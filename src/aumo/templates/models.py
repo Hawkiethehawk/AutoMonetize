@@ -80,6 +80,7 @@ class L5ToolsSpaceSpec(BaseModel):
     config_version: int = 5
     cha: str = ""
     organic_splash_only_31000003: bool = True
+    organic_only_31000003: bool = False
     cards: list[dict[str, Any]] = Field(default_factory=list)
 
 

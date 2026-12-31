@@ -80,6 +80,23 @@ class UnityAdapter(BaseNetworkAdapter):
             if resp.status_code == 403 and "ORGANIZATION_NOT_MIGRATED" in resp.text:
                 raise ValidationBlockedError("Unity organization is not migrated to Unified Platform")
             if resp.status_code == 422:
+                if "name has already been taken" in resp.text.lower():
+                    list_resp = await client.get(self._org_url("/applications"), headers=self._headers())
+                    if list_resp.status_code == 200:
+                        items = list_resp.json()
+                        if isinstance(items, list):
+                            for it in items:
+                                if (
+                                    isinstance(it, dict)
+                                    and str(it.get("storeId") or "").strip().lower() == req.package_name.strip().lower()
+                                    and str(it.get("platform") or "").strip().lower() == "android"
+                                ):
+                                    return AppReceipt(
+                                        platform="unity",
+                                        package_name=req.package_name,
+                                        external_app_id=str(it.get("gameId") or it.get("game_id") or ""),
+                                        external_secondary_id=str(it.get("id") or it.get("application_id") or ""),
+                                    )
                 raise ValidationBlockedError(
                     f"Unity 422 conflict (possible orphan Project name collision): {resp.text[:250]}"
                 )

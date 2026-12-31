@@ -7,7 +7,7 @@
 - **纯 Python 3.12+ 单栈**：整合 FastAPI、Typer、Pydantic v2、httpx、cryptography、keyring 与 Playwright for Python；React/Vite 控制台预构建于 `src/aumo/api/static/`，运行时零 Node.js 依赖。
 - **七层单向依赖（AST 静态守护）**：`core -> storage -> auth/intake -> platforms/tools_engine -> templates/engine/monety -> cli/api`。严禁反向依赖，同层平台适配器之间严禁互相导入。
 - **数据层分离**：主库 `data/aumo.db` 保持 12 张规范化 SQLite 表；跨进程 TTL 租约与速率限制独立存放在 sidecar `data/runtime_leases.db`。
-- **并发执行模型**：统一走确定性状态机 `L1 -> L2 -> (Tools || L3)` 真并行推进，支持双聚合自动等待与有界心跳切片（`--wait`）。
+- **并发执行模型**：**MAX 聚合默认严格按 6 步执行**（`1. MAX 应用 -> 2. MAX 广告单元 -> 3. Tools 参数 -> 4. 广告平台应用 -> 5. 广告平台广告位 -> 6. 绑定到 MAX 广告单元`）；TopOn/AdMob 及双聚合走确定性状态机 `L1 -> L2 -> (Tools || L3)` 真并行推进，均支持有界心跳切片（`--wait`）。
 
 ## 2. 运营与开发严格隔离
 
@@ -21,15 +21,16 @@
   - 纯新建流程：仅展示一次 **Gate 0 确认卡**（包名、品类、账号组、聚合平台、目标网络、模板蓝图），确认后连续推进全流程，禁止中途重复反问。
   - 修改 / 删除 / 原地更新：必须先展示结构化 Diff 摘要，确认一次后再执行。
 - **写后超时零重放**：遇 `UncertainStateError`（退出码 `30`）严禁重复发起写入；立即调用 `aumo run reconcile --plan-id <id> --json` 只读对账，必要时人工核验后再 `aumo run release-uncertain`。
-- **AdMob**：纯 API 通道，禁止浏览器自动化。
-- **Pangle**：L1 使用浏览器通道，L2 由 `platform_policies.pangle_l2_mode` 配置控制（`browser` 或 `api`）。
+- **AdMob**：纯 API 通道，禁止浏览器自动化；完成 `l1 admob` 应用创建后立刻在回执与输出中提供可直接复制的完整 `admob_app_id`（`ca-app-pub-...~...`）；Google Bidding 15 单元由人工创建后通过 `aumo admob import-units` 批量导入 TSV 并可选 `--bind-max` 统一绑定 MAX `ADMOB_BIDDING`（全格式统一 key）。
+- **Pangle / BIGO 原生浏览器自动化**：内置 Python Playwright Handler（惰性导入、内存传加密 `browser_session`、零前端 chunk hash 依赖、遇验证码/登录失效立即结构化阻断且绝不绕过）；Pangle L1 固定走浏览器、L2 由 `platform_policies.pangle_l2_mode` 控制；BIGO L1 强制走门户 GP 导入（永久禁用 `/open/app/add`），新应用审核中（`status=1`）挂起 `BIGO_APP_REVIEW`，过审（`status=2`）后由 Inventory API 建位。
+- **Liftoff**：常规游戏 MAX V5 仅配置 INTER / REWARD / NATIVE（共 9 位，不做 APPOPEN）；HTTP 400 缺少 `app-ads.txt` 时自动成对补齐输出 `vungle.com` 与 `liftoff.ai` 完整两行。
 - **TopOn**：Open API + Portal 回退，禁止 MCP 写入；变现监控默认排除 ADX `66`（`exclude_adx`）；新建或挂载广告源强制 `setup_sw=1` 并回读校验；创建应用使用 Google Play `icon_url`。
-- **AppLovin MAX**：使用 Management API 与 `api_auto` 自动化管理/停用单元，三方广告单元命名禁止携带 Product ID。
+- **AppLovin MAX**：使用 Management API 与 `api_auto` 自动化管理/停用单元（按名称幂等复用已有单元并精确对齐角色），三方广告单元命名禁止携带 Product ID；完成 `l2 max` 后立刻按波次顺序输出可直接复制的双行名称/RID 块（`copyable_units_block`）；常规游戏标准模板参考 `config.example/templates/max-v5-regular-game.example.yaml`（MAX 15 + Tools V5 5 卡 39 位 + 8 平台 88 竞价源）。
 - **瀑布流底价红线**：禁止在瀑布流中配置 `0 < floor_usd < $0.10` 的亚十美分底价（要么省略底价作为兜底，要么 `>= $0.10`）。
 - **Tools Engine（V3/V4/V5）**：
   - HTTP 客户端强制 `follow_redirects=False`，防止 302 跳转泄露 `token` 请求头。
-  - 写入禁止覆盖复制来源的 `remote_id`，禁止在写入时携带 `auto_refresh`。
-  - 自然量开屏保持纯 `31000003`（不混入额外开屏 ID），禁止跨应用共用 TopOn ID。
+  - 写入禁止覆盖复制来源的 `remote_id`，禁止在写入时携带 `auto_refresh`；同身份元组重复配置默认阻断，仅在显式传入 `--confirm-update-remote-ids` 后放行原地覆写。
+  - 自然量场景子集（如仅保留单个开屏场景）属于 L5 模板原子可选开关（`organic_only_31000003` / `organic_splash_only_31000003`），非业务代码硬编码；禁止跨应用共用 TopOn ID。
 
 ## 4. 安全与配置默认值
 

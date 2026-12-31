@@ -6,8 +6,10 @@ import asyncio
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
+import httpx
 import typer
 
 from aumo.core.config import AumoSettings
@@ -21,6 +23,7 @@ from aumo.core.errors import (
     EXIT_WAITING_HUMAN,
     AumoError,
     ConflictError,
+    CryptoError,
     ValidationBlockedError,
 )
 from aumo.core.models import CliResult
@@ -31,6 +34,8 @@ from aumo.intake.feishu import FeishuIntakeClient, demand_record_to_plan_app
 from aumo.storage.db import Database
 from aumo.storage.leases import CrossProcessCoordinator, CrossProcessRateLimiter
 from aumo.storage.repositories import AccountRepo
+from aumo.tools_engine.client import ToolsEngineClient
+from aumo.tools_engine.session import load_tools_session_token
 
 run_app = typer.Typer(help="Plan, confirm (Gate 0), execute, wait, and reconcile parallel runs.")
 
@@ -50,6 +55,11 @@ def _csv_list(raw: str) -> list[str]:
 def plan_run(
     package_name: str = typer.Option("", "--package", help="Single Android package name."),
     packages: str = typer.Option("", "--packages", help="Comma-separated multi-package list."),
+    app_specs: list[str] = typer.Option(
+        [],
+        "--app",
+        help="Repeatable app spec: package_name|product_id|internal_code|store_url",
+    ),
     from_feishu: str = typer.Option("", "--from-feishu", help="Read-only Feishu demand table key (e.g. game/utility)."),
     query: str = typer.Option("", "--query", help="Optional Feishu keyword filter when --packages is omitted."),
     product_id: str = typer.Option("", "--product-id"),
@@ -103,9 +113,28 @@ def plan_run(
                 apps.append(app_dict)
                 if not meds and rec.mediation_platforms:
                     meds = list(rec.mediation_platforms)
+        elif app_specs:
+            for raw_spec in app_specs:
+                parts = [p.strip() for p in raw_spec.split("|")]
+                pkg = parts[0] if len(parts) > 0 else ""
+                if not pkg:
+                    raise ValidationBlockedError(f"Invalid --app spec (empty package_name): {raw_spec!r}")
+                pid = parts[1] if len(parts) > 1 else ""
+                code = parts[2] if len(parts) > 2 else ""
+                surl = parts[3] if len(parts) > 3 else ""
+                apps.append(
+                    {
+                        "package_name": pkg,
+                        "product_id": pid,
+                        "internal_code": code,
+                        "store_url": surl,
+                        "category": category,
+                        "market_platforms": list(market_list),
+                    }
+                )
         else:
             if not pkg_list:
-                raise ValidationBlockedError("Provide --package, --packages, or --from-feishu")
+                raise ValidationBlockedError("Provide --app, --package, --packages, or --from-feishu")
             for pkg in pkg_list:
                 apps.append(
                     {
@@ -175,6 +204,11 @@ def execute_run(
     plan_id: str = typer.Option(..., "--plan-id"),
     networks: str = typer.Option("", "--networks"),
     layers: str = typer.Option("", "--layers"),
+    confirm_update_remote_ids: str = typer.Option(
+        "",
+        "--confirm-update-remote-ids",
+        help="Comma-separated Tools Engine remote config IDs explicitly confirmed for in-place overwrite.",
+    ),
     wait: float = typer.Option(180.0, "--wait", help="Bounded time-slice seconds (0 = unbounded)."),
     as_json: bool = typer.Option(True, "--json/--no-json"),
 ) -> None:
@@ -204,26 +238,99 @@ def execute_run(
     worker_owner = f"pid-{os.getpid()}-{plan_id}"
     net_list = _csv_list(networks) or None
     layer_list = _csv_list(layers) or None
+    confirmed_remote_ids = _csv_list(confirm_update_remote_ids)
+
+    def _on_step_complete(step: dict[str, Any], receipt: dict[str, Any]) -> None:
+        layer = str(step.get("layer") or "")
+        plat = str(step.get("platform") or "")
+        pkg = str(step.get("app_package") or "")
+        if layer == "l2" and plat == "max":
+            block = str(receipt.get("copyable_units_block") or "").strip()
+            if block:
+                if as_json:
+                    typer.echo(
+                        json.dumps(
+                            {
+                                "event": "max_units_ready",
+                                "package_name": pkg,
+                                "copyable_units_block": block,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        err=True,
+                    )
+                else:
+                    typer.echo(f"=== MAX Ad Units ({pkg}) ===\n{block}")
+        elif layer == "l1" and plat == "admob":
+            admob_app_id = str(receipt.get("admob_app_id") or receipt.get("external_app_id") or "").strip()
+            if admob_app_id:
+                if as_json:
+                    typer.echo(
+                        json.dumps(
+                            {
+                                "event": "admob_app_ready",
+                                "package_name": pkg,
+                                "admob_app_id": admob_app_id,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        err=True,
+                    )
+                else:
+                    typer.echo(f"=== AdMob App ID ({pkg}) ===\n{admob_app_id}")
 
     async def _run_with_lease() -> dict[str, Any]:
         async with coordinator.plan_lease(plan_id, owner=worker_owner):
             secrets = build_secrets_provider(settings.key_backend, settings.master_key)
             account_repo = AccountRepo(db, secrets)
-            wiring = OrchestratorWiring(
-                db,
-                ext_cfg,
-                account_repo,
-                rate_limiter=rate_limiter,
-                coordinator=coordinator,
-                worker_owner=worker_owner,
+            tools_client: ToolsEngineClient | None = None
+            session_file_raw = ext_cfg.tools_engine.session_file.strip()
+            if session_file_raw:
+                session_path = Path(session_file_raw)
+                if session_path.is_file():
+                    try:
+                        token = load_tools_session_token(session_path, secrets)
+                    except (CryptoError, OSError):
+                        token = ""
+                    if token:
+                        tools_client = ToolsEngineClient(
+                            ext_cfg.tools_engine,
+                            write_policy=ext_cfg.write_policy,
+                            token=token,
+                        )
+            http_client = (
+                httpx.AsyncClient(timeout=30.0, proxy=settings.http_proxy)
+                if settings.http_proxy.strip()
+                else None
             )
-            runner = ExecutionRunner(db, hooks=wiring.build_hooks(plan_id))
-            return await runner.execute_plan(
-                plan_id,
-                networks_filter=net_list,
-                layers_filter=layer_list,
-                time_budget_seconds=(wait if wait > 0 else None),
-            )
+            try:
+                wiring = OrchestratorWiring(
+                    db,
+                    ext_cfg,
+                    account_repo,
+                    http_client=http_client,
+                    tools_client=tools_client,
+                    rate_limiter=rate_limiter,
+                    coordinator=coordinator,
+                    worker_owner=worker_owner,
+                )
+                runner = ExecutionRunner(
+                    db,
+                    hooks=wiring.build_hooks(
+                        plan_id,
+                        confirmed_update_remote_ids=confirmed_remote_ids,
+                        on_step_complete=_on_step_complete,
+                    ),
+                )
+                return await runner.execute_plan(
+                    plan_id,
+                    networks_filter=net_list,
+                    layers_filter=layer_list,
+                    time_budget_seconds=(wait if wait > 0 else None),
+                )
+            finally:
+                if http_client is not None:
+                    await http_client.aclose()
 
     try:
         summary = asyncio.run(_run_with_lease())

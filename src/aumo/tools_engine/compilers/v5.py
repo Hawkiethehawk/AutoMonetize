@@ -98,6 +98,10 @@ class ToolsV5Compiler:
         )
         self._validate_max_audience_and_order(req, cards)
 
+        ctl = {
+            "ccount": int(req.ctl.get("ccount", 2)),
+            "sswait": int(req.ctl.get("sswait", 500)),
+        }
         spaces: list[dict[str, Any]] = []
         for card in cards:
             if card.is_shared:
@@ -118,6 +122,7 @@ class ToolsV5Compiler:
                     "space_id": card.space_ids[0],
                     "space_type": " ",  # Single space mandatory for standalone unreferenced V5 card.
                     "ad_type": card.ad_type,
+                    "ctl": dict(ctl),
                     "rid": rids,
                 }
                 if card.extras:
@@ -132,6 +137,7 @@ class ToolsV5Compiler:
                     anchor_row: dict[str, Any] = {
                         "space_id": anchor_id,
                         "ad_type": str(card.rids[idx - 1].get("ad_type") or card.ad_type),
+                        "ctl": dict(ctl),
                         "rid": [single_rid],
                     }
                     if card.extras:
@@ -142,39 +148,35 @@ class ToolsV5Compiler:
                         {
                             "space_id": sid,
                             "space_type": "ref",
-                            "ref": list(anchor_ids),
                             "ad_type": card.ad_type,
+                            "ctl": dict(ctl),
+                            "rid": [{"rid_id": aid} for aid in anchor_ids],
                         }
                     )
 
-        ctl = {
-            "ccount": int(req.ctl.get("ccount", 2)),
-            "sswait": int(req.ctl.get("sswait", 500)),
-        }
         param_json: dict[str, Any] = {
+            "ext": {"space_request_id": current_space_request_id(), "stg": req.stg or "3"},
             "platforms": encode_platforms(req),
-            "ext": {"stg": req.stg or "1"},
-            "ctl": ctl,
-            # V5 always zeroes legacy targeting fields in favor of outer `rule_id`.
-            "group_by_type": 0,
-            "country_codes": [],
-            "new_user_type": 0,
             "spaces": spaces,
-            "space_request_id": current_space_request_id(),
         }
         if not organic:
             param_json["media_platform"] = req.media_platform or req.market_platform
 
         payload: dict[str, Any] = {
             "app_id": req.l2.product_id,
-            "cha": req.cha,
             "sub_id": req.sub_id,
+            "cha": req.cha,
+            "config_version": 5,
+            # V5 always zeroes legacy targeting fields in favor of outer `rule_id`.
+            "group_by_type": 0,
+            "country_codes": [],
+            "new_user_type": 0,
             "market_platform": "" if organic else req.market_platform,
             "monetize_platform": req.l2.mediation_platforms[0].value,
-            "config_version": 5,
-            "rule_id": req.rule_id,
             "param_json": param_json,
         }
+        if req.rule_id is not None:
+            payload["rule_id"] = req.rule_id
         if req.remote_id:
             payload["id"] = req.remote_id
         self.validate_payload(payload, req)
@@ -207,7 +209,11 @@ class ToolsV5Compiler:
             )
         grouped: dict[tuple[str, ...], list[str]] = {}
         for ref in refs:
-            key = tuple(str(r) for r in (ref.get("ref") or []))
+            raw_refs = ref.get("ref")
+            if raw_refs:
+                key = tuple(str(r) for r in raw_refs)
+            else:
+                key = tuple(str(r.get("rid_id") or "") for r in (ref.get("rid") or []) if isinstance(r, dict))
             grouped.setdefault(key, []).append(str(ref["space_id"]))
         for anchor_tuple, sids in grouped.items():
             primary = anchor_tuple[0].rsplit("-", 1)[0] if anchor_tuple else ""
@@ -237,7 +243,7 @@ class ToolsV5Compiler:
         pj = payload.get("param_json") or {}
         if int(payload.get("config_version") or 0) != 5:
             raise ValidationBlockedError("V5 compiler requires config_version=5")
-        if pj.get("group_by_type") != 0 or pj.get("country_codes") != [] or pj.get("new_user_type") != 0:
+        if payload.get("group_by_type") != 0 or payload.get("country_codes") != [] or payload.get("new_user_type") != 0:
             raise ValidationBlockedError("V5 must zero out group_by_type, country_codes, and new_user_type")
 
         spaces = pj.get("spaces") or []
@@ -246,6 +252,9 @@ class ToolsV5Compiler:
             if sp.get("space_type") == "ref":
                 for ref in sp.get("ref") or []:
                     referenced.add(str(ref))
+                for rid_item in sp.get("rid") or []:
+                    if isinstance(rid_item, dict) and rid_item.get("rid_id"):
+                        referenced.add(str(rid_item["rid_id"]))
 
         for sp in spaces:
             sid = str(sp.get("space_id") or "")

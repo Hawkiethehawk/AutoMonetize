@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -57,6 +58,58 @@ def validate_max_path_allowed(method: str, path: str) -> None:
         if m == allowed_m and rx.match(clean_path):
             return
     raise ValidationBlockedError(f"Disallowed MAX Management API route: {m} {clean_path}")
+
+
+MAX_WAVE_ROLE_ORDER: tuple[str, ...] = (
+    "open_old",
+    "inter_old",
+    "rw_old",
+    "native",
+    "open_new",
+    "inter_new",
+    "rw_new",
+    "open_30_old",
+    "intopen_old",
+    "open_50_new",
+    "intopen_new",
+    "openmix_old",
+    "intopen_50_old",
+    "openmix_new",
+    "intopen_100_new",
+)
+_MAX_WAVE_ROLE_INDEX: dict[str, int] = {role: idx for idx, role in enumerate(MAX_WAVE_ROLE_ORDER)}
+
+
+def format_max_units_copyable_block(
+    units: Sequence[tuple[str, str, str]] | Mapping[str, tuple[str, str]],
+) -> str:
+    """Render wave-ordered alternating two-line copyable block (`name` line then `RID` line).
+
+    Accepts either a sequence of `(role, unit_name, external_id)` tuples or a
+    `{role: (unit_name, external_id)}` mapping. Known MAX roles follow
+    `MAX_WAVE_ROLE_ORDER`; any additional roles follow in their original order.
+    """
+    items: list[tuple[int, str, str, str]] = []
+    if isinstance(units, Mapping):
+        for orig_idx, (role, pair) in enumerate(units.items()):
+            items.append((orig_idx, str(role), str(pair[0]), str(pair[1])))
+    else:
+        for orig_idx, (role, uname, ext_id) in enumerate(units):
+            items.append((orig_idx, str(role), str(uname), str(ext_id)))
+
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            0 if item[1] in _MAX_WAVE_ROLE_INDEX else 1,
+            _MAX_WAVE_ROLE_INDEX.get(item[1], item[0]),
+            item[0],
+        ),
+    )
+    lines: list[str] = []
+    for _orig_idx, _role, uname, ext_id in ordered:
+        lines.append(uname)
+        lines.append(ext_id)
+    return "\n".join(lines)
 
 
 def format_max_delivery_blocks(admob_app_id: str, units: list[PlacementReceipt]) -> str:
@@ -253,20 +306,56 @@ class MaxAdapter(BaseAggregatorAdapter):
         package_name: str,
         units: list[PlacementCreateRequest],
     ) -> tuple[list[PlacementReceipt], list[str]]:
-        """Automated multi-wave unit creation with conflict disable & full re-enable."""
+        """Automated multi-wave unit creation with name-based reuse, conflict disable & full re-enable."""
         self._require_write("create_units_with_api_auto")
         existing = await self.list_ad_units()
         active_by_fmt: dict[str, list[str]] = defaultdict(list)
+        existing_by_name: dict[str, dict[str, Any]] = {}
         for u in existing:
-            if u.get("package_name") == package_name and not u.get("disabled"):
-                active_by_fmt[str(u.get("ad_format"))].append(str(u.get("id")))
+            if u.get("package_name") != package_name:
+                continue
+            uid = str(u.get("id") or "")
+            uname = str(u.get("name") or "").strip()
+            if uname and uid:
+                existing_by_name[uname] = u
+            if not u.get("disabled") and uid:
+                active_by_fmt[str(u.get("ad_format"))].append(uid)
 
         disabled_for_waves: list[str] = []
         created: list[PlacementReceipt] = []
+        to_create: list[PlacementCreateRequest] = []
 
-        # Group requested units into conflict-free waves (at most 1 per format per wave).
+        for req in units:
+            existing_u = existing_by_name.get(req.name)
+            if existing_u is not None:
+                max_fmt = _FORMAT_TO_MAX.get(req.ad_format, "")
+                existing_fmt = str(existing_u.get("ad_format") or "")
+                if existing_fmt and max_fmt and existing_fmt != max_fmt:
+                    raise ValidationBlockedError(
+                        f"Existing MAX unit {req.name!r} has ad_format={existing_fmt!r}, expected {max_fmt!r}"
+                    )
+                existing_uid = str(existing_u["id"])
+                if bool(existing_u.get("disabled")) and existing_uid not in disabled_for_waves:
+                    disabled_for_waves.append(existing_uid)
+                created.append(
+                    PlacementReceipt(
+                        platform="max",
+                        external_id=existing_uid,
+                        name=str(existing_u.get("name") or req.name),
+                        ad_format=req.ad_format,
+                        reused=True,
+                        extra={
+                            "ad_format": existing_fmt or max_fmt,
+                            "template_size": str(existing_u.get("template_size") or ""),
+                        },
+                    )
+                )
+            else:
+                to_create.append(req)
+
+        # Group only missing units into conflict-free waves (at most 1 per format per wave).
         waves: list[list[PlacementCreateRequest]] = []
-        remaining = list(units)
+        remaining = list(to_create)
         while remaining:
             wave: list[PlacementCreateRequest] = []
             seen_fmt: set[AdFormat] = set()
@@ -302,7 +391,8 @@ class MaxAdapter(BaseAggregatorAdapter):
                     else:
                         active_by_fmt[max_fmt].append(receipt.external_id)
 
-        # Re-enable every unit disabled during this run and assert zero remain disabled.
+        # Re-enable every unit disabled during this run (including reused previously-disabled ones)
+        # and assert zero remain disabled.
         still_disabled: list[str] = []
         for uid in disabled_for_waves:
             after = await self.set_unit_disabled(uid, disabled=False, expected_package_name=package_name)
@@ -313,6 +403,7 @@ class MaxAdapter(BaseAggregatorAdapter):
                 f"MAX api_auto left units disabled after re-enable: {still_disabled}",
                 details={"still_disabled": still_disabled},
             )
+        self._unit_list_cache = None
         return created, disabled_for_waves
 
     # ---------------- L3: Network Bindings, Waterfall & bid_floors ----------------
@@ -335,8 +426,13 @@ class MaxAdapter(BaseAggregatorAdapter):
             raise ValidationBlockedError(
                 "MAX BidMachine binding requires fixed Source UUID (not numeric source_id)"
             )
-        if spec.network_key == "UNITY_BIDDING" and not spec.ad_network_app_id.isdigit():
-            raise ValidationBlockedError("MAX Unity binding requires numeric game_id (not UUID)")
+        if spec.network_key == "UNITY_BIDDING":
+            if not spec.ad_network_app_id.isdigit():
+                raise ValidationBlockedError("MAX Unity binding requires numeric game_id (not UUID)")
+            if _UUID_RE.match(spec.ad_network_ad_unit_id):
+                raise ValidationBlockedError(
+                    "MAX Unity binding requires placement name/ID, not placement UUID"
+                )
 
     @staticmethod
     def enforce_cross_audience_uniqueness(bindings: list[MaxNetworkBindingSpec]) -> None:
@@ -358,22 +454,63 @@ class MaxAdapter(BaseAggregatorAdapter):
             seen[key] = aud
 
     @staticmethod
+    def _normalize_network_settings(raw: Any) -> dict[str, dict[str, Any]]:
+        """Normalize MAX `ad_network_settings` (API list of single-key dicts or dict) into a map."""
+        if not raw:
+            return {}
+        if isinstance(raw, dict):
+            return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        if isinstance(raw, list):
+            out: dict[str, dict[str, Any]] = {}
+            for item in raw:
+                if isinstance(item, dict):
+                    for k, v in item.items():
+                        if isinstance(v, dict):
+                            out[str(k)] = dict(v)
+            return out
+        raise ValidationBlockedError(f"Unexpected MAX ad_network_settings shape: {type(raw).__name__}")
+
+    @staticmethod
+    def _serialize_network_settings(settings_map: dict[str, dict[str, Any]]) -> list[dict[str, dict[str, Any]]]:
+        """Serialize merged network settings to MAX Management API array format."""
+        return [{k: v} for k, v in settings_map.items()]
+
+    @staticmethod
     def _to_max_network_entry(spec: MaxNetworkBindingSpec) -> dict[str, Any]:
         entry: dict[str, Any] = {
-            "ad_network_app_id": spec.ad_network_app_id,
             "ad_network_ad_unit_id": spec.ad_network_ad_unit_id,
             "countries": spec.countries.model_dump(),
             "disabled": spec.disabled,
         }
-        if spec.ad_network_app_key:
-            entry["ad_network_app_key"] = spec.ad_network_app_key
-        if spec.extra_parameters:
-            entry["extraParameters"] = dict(spec.extra_parameters)
         if spec.cpm is not None:
             entry["cpm"] = spec.cpm
         if spec.bid_floors:
             entry["bid_floors"] = [bf.model_dump() for bf in spec.bid_floors]
         return entry
+
+    @classmethod
+    def _apply_binding(cls, settings_map: dict[str, dict[str, Any]], spec: MaxNetworkBindingSpec) -> None:
+        net_cfg = dict(settings_map.get(spec.network_key) or {})
+        existing_list = list(net_cfg.get("ad_network_ad_units") or [])
+        new_entry = cls._to_max_network_entry(spec)
+        replaced = False
+        for idx, cur_item in enumerate(existing_list):
+            if cur_item.get("ad_network_ad_unit_id") == spec.ad_network_ad_unit_id:
+                existing_list[idx] = new_entry
+                replaced = True
+                break
+        if not replaced:
+            existing_list.append(new_entry)
+        net_cfg["ad_network_app_id"] = spec.ad_network_app_id
+        net_cfg["disabled"] = False
+        net_cfg["ad_network_ad_units"] = existing_list
+        if spec.ad_network_app_key:
+            net_cfg["ad_network_app_key"] = spec.ad_network_app_key
+        if spec.extra_parameters:
+            merged_extras = dict(net_cfg.get("extraParameters") or {})
+            merged_extras.update(spec.extra_parameters)
+            net_cfg["extraParameters"] = merged_extras
+        settings_map[spec.network_key] = net_cfg
 
     async def bind_network_sources(
         self,
@@ -400,28 +537,10 @@ class MaxAdapter(BaseAggregatorAdapter):
         for unit_id, unit_bindings in by_unit.items():
             async with self._unit_lock(unit_id):
                 current = await self.get_unit(unit_id, include_networks=True)
-                settings: dict[str, Any] = dict(current.get("ad_network_settings") or {})
+                settings = self._normalize_network_settings(current.get("ad_network_settings"))
                 merged = {k: dict(v) for k, v in settings.items()}
                 for b in unit_bindings:
-                    net_cfg = dict(merged.get(b.network_key) or {})
-                    existing_list = list(net_cfg.get("ad_network_ad_units") or [])
-                    new_entry = self._to_max_network_entry(b)
-                    # Preserve untouched units; replace matching ID in place.
-                    replaced = False
-                    for idx, cur_item in enumerate(existing_list):
-                        if cur_item.get("ad_network_ad_unit_id") == b.ad_network_ad_unit_id:
-                            old_extras = dict(cur_item.get("extraParameters") or {})
-                            old_extras.update(new_entry.get("extraParameters") or {})
-                            if old_extras:
-                                new_entry["extraParameters"] = old_extras
-                            existing_list[idx] = new_entry
-                            replaced = True
-                            break
-                    if not replaced:
-                        existing_list.append(new_entry)
-                    net_cfg["disabled"] = False
-                    net_cfg["ad_network_ad_units"] = existing_list
-                    merged[b.network_key] = net_cfg
+                    self._apply_binding(merged, b)
 
                 body: dict[str, Any] = {
                     "id": unit_id,
@@ -430,8 +549,12 @@ class MaxAdapter(BaseAggregatorAdapter):
                     "ad_format": current["ad_format"],
                     "package_name": current["package_name"],
                     "disabled": bool(current.get("disabled", False)),
-                    "ad_network_settings": merged,
+                    "ad_network_settings": self._serialize_network_settings(merged),
                 }
+                for extra_key in ("extraParameters", "extra_parameters"):
+                    if extra_key in current:
+                        body[extra_key] = dict(current[extra_key]) if isinstance(current[extra_key], dict) else current[extra_key]
+                        break
                 if current.get("ad_format") == "NATIVE":
                     body["template_size"] = current.get("template_size") or "custom_template_1"
 
@@ -446,12 +569,12 @@ class MaxAdapter(BaseAggregatorAdapter):
                 except ValidationBlockedError:
                     # Fallback to per-network writes to isolate the failing network.
                     for b in unit_bindings:
-                        single_settings = dict(settings)
-                        single_net = dict(single_settings.get(b.network_key) or {})
-                        single_net["disabled"] = False
-                        single_net["ad_network_ad_units"] = [self._to_max_network_entry(b)]
-                        single_settings[b.network_key] = single_net
-                        single_body = {**body, "ad_network_settings": single_settings}
+                        single_settings = {k: dict(v) for k, v in settings.items()}
+                        self._apply_binding(single_settings, b)
+                        single_body = {
+                            **body,
+                            "ad_network_settings": self._serialize_network_settings(single_settings),
+                        }
                         try:
                             await self._request(
                                 "POST",

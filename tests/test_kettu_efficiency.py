@@ -239,11 +239,13 @@ async def test_bounded_time_slice_and_cli_wait(tmp_path: Path, monkeypatch: pyte
     assert w1.exit_code == EXIT_IN_PROGRESS
     assert json.loads(w1.output)["should_report_progress"] is True
 
-    # Resume finishes remaining steps with zero duplicate App 1 L1 calls.
+    # Resume finishes remaining steps with zero duplicate L1 calls.
     before_count = len(l1_calls)
     s2 = await runner.execute_plan(pid, time_budget_seconds=5.0)
     assert s2["status"] == "completed"
-    assert len(l1_calls) == before_count + 2  # Only App 2 L1 steps executed!
+    assert len(l1_calls) == 4
+    assert len(set(l1_calls)) == 4  # Every (app, platform) L1 step executed exactly once!
+    assert before_count < len(l1_calls)
 
     w2 = cli.invoke(cli_app, ["run", "wait", "--plan-id", pid, "--timeout", "0.5", "--poll-interval", "0.03", "--json"])
     assert w2.exit_code == EXIT_OK

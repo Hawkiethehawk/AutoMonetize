@@ -40,7 +40,7 @@ class BrowserDriver(Protocol):
 
 
 class PlaywrightBrowserDriver:
-    """Default Playwright for Python driver (Chromium/Edge, lazy import)."""
+    """Default Playwright for Python driver dispatching to registered native handlers."""
 
     def __init__(self, *, browser_channel: str | None = "msedge") -> None:
         self._channel = browser_channel
@@ -56,34 +56,26 @@ class PlaywrightBrowserDriver:
         headless: bool = True,
         timeout_seconds: float = 60.0,
     ) -> BrowserActionResult:
-        # Lazy import keeps API-only CLI commands instant and dependency-light.
-        from playwright.async_api import async_playwright
+        from aumo.platforms.browser_handlers import get_browser_handler
 
-        async with async_playwright() as pw:
-            launch_kwargs: dict[str, Any] = {"headless": headless}
-            if self._channel:
-                launch_kwargs["channel"] = self._channel
-            browser = await pw.chromium.launch(**launch_kwargs)
-            try:
-                ctx_kwargs: dict[str, Any] = {}
-                if storage_state is not None:
-                    ctx_kwargs["storage_state"] = storage_state
-                context = await browser.new_context(**ctx_kwargs)
-                context.set_default_timeout(timeout_seconds * 1000.0)
-                page = await context.new_page()
-                try:
-                    # Concrete platform flows dispatch through registered Python handlers.
-                    _ = page, credentials, params
-                    return BrowserActionResult(
-                        ok=False,
-                        error_code="browser_handler_not_bound",
-                        error_message=(
-                            f"Interactive Playwright handler for {platform}.{action} requires "
-                            "binding a live portal selector workflow"
-                        ),
-                    )
-                finally:
-                    await page.close()
-                    await context.close()
-            finally:
-                await browser.close()
+        handler = get_browser_handler(platform, action)
+        if handler is not None:
+            result: BrowserActionResult = await handler(
+                action=action,
+                params=params,
+                storage_state=storage_state,
+                credentials=credentials,
+                headless=headless,
+                timeout_seconds=timeout_seconds,
+                browser_channel=self._channel,
+            )
+            return result
+
+        return BrowserActionResult(
+            ok=False,
+            error_code="browser_handler_not_bound",
+            error_message=(
+                f"Interactive Playwright handler for {platform}.{action} requires "
+                "binding a live portal selector workflow"
+            ),
+        )

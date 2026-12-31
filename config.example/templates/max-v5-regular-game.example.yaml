@@ -1,0 +1,196 @@
+# Public sanitized example template: MAX V5 Regular Game (15 Roles + 8-Network Bidding Matrix + Tools V5)
+# Copy to `config/templates/max-v5-regular-game.yaml` and replace `l1_profile_ref` with your local profile slug.
+#
+# Conventions:
+# - MAX ad unit names retain `{product_id}` (`GP_applovin_{product_id}_<suffix>_0`).
+# - Third-party network placement names omit `{product_id}` automatically.
+# - AdMob Google Bidding (15 units) are created manually in AdMob and imported via `aumo admob import-units --bind-max`.
+# - Liftoff covers INTER/REWARD/NATIVE only (9 units, no APPOPEN).
+# - DT Exchange / Unity cover INTER/REWARD only (8 units each).
+# - BidMachine / BIGO cover INTER/REWARD/NATIVE (9 units each; BIGO requires app review status=2 before slot creation).
+# - Tools V5 has 5 cards / 39 spaces; `organic_only_31000003` is an optional template switch (not hardcoded).
+
+atoms:
+  - atom_key: "max-v5-15roles"
+    layer: "l2_placement"
+    version: 1
+    name: "MAX V5 15 Standard Roles (6 Waves)"
+    platform: "max"
+    spec:
+      aggregator: "max"
+      units:
+        - { role: "inter_old",       name_template: "GP_applovin_{product_id}_int_old_0",          ad_format: "interstitial", wave: 1 }
+        - { role: "inter_new",       name_template: "GP_applovin_{product_id}_int_new_0",          ad_format: "interstitial", wave: 2 }
+        - { role: "intopen_old",     name_template: "GP_applovin_{product_id}_intopen_old_0",      ad_format: "interstitial", wave: 3 }
+        - { role: "intopen_new",     name_template: "GP_applovin_{product_id}_intopen_new_0",      ad_format: "interstitial", wave: 4 }
+        - { role: "intopen_50_old",  name_template: "GP_applovin_{product_id}_intopen_50_old_0",   ad_format: "interstitial", wave: 5 }
+        - { role: "intopen_100_new", name_template: "GP_applovin_{product_id}_intopen_100_new_0",  ad_format: "interstitial", wave: 6 }
+        - { role: "open_old",        name_template: "GP_applovin_{product_id}_open_old_0",         ad_format: "app_open",     wave: 1 }
+        - { role: "open_new",        name_template: "GP_applovin_{product_id}_open_new_0",         ad_format: "app_open",     wave: 2 }
+        - { role: "open_30_old",     name_template: "GP_applovin_{product_id}_open_30_old_0",      ad_format: "app_open",     wave: 3 }
+        - { role: "open_50_new",     name_template: "GP_applovin_{product_id}_open_50_new_0",      ad_format: "app_open",     wave: 4 }
+        - { role: "openmix_old",     name_template: "GP_applovin_{product_id}_openmix_old_0",      ad_format: "app_open",     wave: 5 }
+        - { role: "openmix_new",     name_template: "GP_applovin_{product_id}_openmix_new_0",      ad_format: "app_open",     wave: 6 }
+        - { role: "rw_old",          name_template: "GP_applovin_{product_id}_rw_old_0",           ad_format: "rewarded",     wave: 1 }
+        - { role: "rw_new",          name_template: "GP_applovin_{product_id}_rw_new_0",           ad_format: "rewarded",     wave: 2 }
+        - { role: "native",          name_template: "GP_applovin_{product_id}_native_0",           ad_format: "native",       wave: 1 }
+
+  - atom_key: "max-v5-bidding-matrix"
+    layer: "l4_source_floor"
+    version: 1
+    name: "MAX V5 8-Network Bidding Matrix"
+    platform: "max"
+    spec:
+      aggregator: "max"
+      sources:
+        # INTER (6 roles) — 8 networks
+        - { placement_role: "inter_old",       network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_old",       network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "inter_new",       network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_old",     network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_new",     network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_50_old",  network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "intopen_100_new", network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        # REWARD (2 roles) — 8 networks
+        - { placement_role: "rw_old",          network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_old",          network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "unity",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "dt_exchange", bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "rw_new",          network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        # APPOPEN (6 roles) — admob / mintegral / pangle (no liftoff, dt_exchange, unity, bidmachine)
+        - { placement_role: "open_old",        network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_old",        network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_old",        network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_new",        network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_new",        network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_new",        network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_30_old",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_30_old",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_30_old",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_50_new",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_50_new",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "open_50_new",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_old",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_old",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_old",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_new",     network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_new",     network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "openmix_new",     network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        # NATIVE (1 shared role) — admob / mintegral / pangle / liftoff / bidmachine / bigo
+        - { placement_role: "native",          network_platform: "admob",       bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "native",          network_platform: "mintegral",   bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "native",          network_platform: "pangle",      bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "native",          network_platform: "liftoff",     bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "native",          network_platform: "bidmachine",  bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+        - { placement_role: "native",          network_platform: "bigo",        bidding: true, count: 1, floors_usd: [], setup_sw: 1 }
+
+  - atom_key: "max-v5-space-cards"
+    layer: "l5_tools_space"
+    version: 1
+    name: "MAX V5 Tools Engine Space Cards (5 Cards / 39 Spaces)"
+    platform: "max"
+    spec:
+      config_version: 5
+      cha: "google"
+      organic_splash_only_31000003: true
+      organic_only_31000003: true
+      cards:
+        - primary_space_id: "49000001"
+          space_ids: ["49000001"]
+          ad_type: "msg"
+          rid_roles:
+            - { role: "native" }
+        - primary_space_id: "29000001"
+          space_ids: ["29000001", "29000097", "29000098", "29000099", "29000002", "29000003", "29000004", "29000005", "29000006", "29000007", "29000008", "29000009"]
+          ad_type: "plaque"
+          rid_roles:
+            - { role: "inter_new", audience: "new" }
+            - { role: "inter_old", audience: "old" }
+        - primary_space_id: "31000003"
+          space_ids: ["31000003", "31000004", "31000005", "39000001"]
+          ad_type: "splash"
+          rid_roles:
+            - { role: "open_new", audience: "new" }
+            - { role: "open_50_new", audience: "new", organic: false }
+            - { role: "open_old", audience: "old" }
+            - { role: "open_30_old", audience: "old", organic: false }
+        - primary_space_id: "31000006"
+          space_ids: ["31000006", "31000007", "31000008"]
+          ad_type: "splash"
+          rid_roles:
+            - { role: "intopen_100_new", audience: "new", ad_type: "plaque" }
+            - { role: "intopen_new", audience: "new", ad_type: "plaque" }
+            - { role: "openmix_new", audience: "new", ad_type: "splash" }
+            - { role: "intopen_50_old", audience: "old", ad_type: "plaque" }
+            - { role: "intopen_old", audience: "old", ad_type: "plaque" }
+            - { role: "openmix_old", audience: "old", ad_type: "splash" }
+        - primary_space_id: "19000001"
+          space_ids: ["19000001", "19000097", "19000002", "19000003", "19000004", "19000005", "19000006", "19000007", "19000008", "19000009", "19000099", "11000004"]
+          ad_type: "video"
+          rid_roles:
+            - { role: "rw_new", audience: "new" }
+            - { role: "rw_old", audience: "old" }
+
+bundle:
+  bundle_key: "max-v5-regular-game"
+  version: 1
+  name: "MAX V5 Regular Game Standard Template (15 Roles + 8-Network Matrix + Tools V5)"
+  category: "regular_game"
+  mediation_platforms: ["max"]
+  l1_profile_ref: "regular-game-default"
+  l2_placement_refs: ["max-v5-15roles@1"]
+  l3_traffic_group_refs: []
+  l4_source_floor_refs: ["max-v5-bidding-matrix@1"]
+  l5_tools_space_refs: ["max-v5-space-cards@1"]

@@ -10,6 +10,7 @@ All base URLs are read from external `ToolsEngineConfig` (zero hardcoded domains
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -28,6 +29,8 @@ from aumo.tools_engine.compilers.base import (
     config_identity_tuple,
 )
 from aumo.tools_engine.compilers.registry import ToolsCompilerRegistry, build_default_tools_registry
+
+_SUCCESS_CODES = frozenset((0, 1, 100, 200, 201))
 
 
 class ToolsEngineClient:
@@ -70,7 +73,7 @@ class ToolsEngineClient:
             )
             if resp.is_redirect:
                 return False
-            return resp.status_code == 200 and resp.json().get("code") in (0, 200)
+            return resp.status_code == 200 and resp.json().get("code") in _SUCCESS_CODES
         finally:
             if owns:
                 await client.aclose()
@@ -90,7 +93,8 @@ class ToolsEngineClient:
                 resp = await client.post(
                     f"{self._config.config_base_url.rstrip('/')}/api/business/oversea/ad/config/page",
                     headers=self._headers(),
-                    json={"app_id": app_id, "page": page, "page_size": page_size},
+                    params={"page": page, "size": page_size},
+                    json={"app_id": str(app_id)},
                     follow_redirects=False,
                 )
                 if resp.is_redirect:
@@ -106,7 +110,7 @@ class ToolsEngineClient:
 
                 body = resp.json()
                 data = body.get("data") or {}
-                total = data.get("total")
+                total = data.get("total", data.get("count"))
                 if total is not None:
                     total_int = int(total)
                     if expected_total is None:
@@ -115,7 +119,7 @@ class ToolsEngineClient:
                         raise ValidationBlockedError(
                             f"Tools Engine pagination unstable: total changed {expected_total} -> {total_int}"
                         )
-                rows = list(data.get("list") or data.get("records") or [])
+                rows = list(data.get("records") or data.get("list") or data.get("items") or [])
                 if not rows:
                     break
                 for row in rows:
@@ -177,13 +181,21 @@ class ToolsEngineClient:
                     details={"existing_id": row.get("id")},
                 )
 
+        wire_payload = dict(payload)
+        if isinstance(wire_payload.get("param_json"), dict):
+            wire_payload["param_json"] = json.dumps(
+                wire_payload["param_json"],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
         client, owns = self._client()
         try:
             try:
                 resp = await client.post(
                     f"{self._config.config_base_url.rstrip('/')}/api/business/oversea/ad/config/save_or_update",
                     headers=self._headers(),
-                    json=payload,
+                    json=wire_payload,
                     follow_redirects=False,
                 )
             except (TimeoutError, httpx.TimeoutException) as exc:
@@ -207,9 +219,15 @@ class ToolsEngineClient:
                 raise ValidationBlockedError(f"Tools Engine save_or_update HTTP {resp.status_code}")
 
             body = resp.json()
-            if body.get("code") not in (0, 200):
+            if body.get("code") not in _SUCCESS_CODES:
                 raise ValidationBlockedError(f"Tools Engine rejected save: {body.get('msg')}")
-            remote_id = str((body.get("data") or {}).get("id") or target_id or "")
+            raw_data = body.get("data")
+            if isinstance(raw_data, dict):
+                remote_id = str(raw_data.get("id") or target_id or "")
+            elif raw_data not in (None, "", True, False):
+                remote_id = str(raw_data)
+            else:
+                remote_id = str(target_id or "")
             verify_url = (
                 f"{self._config.verify_base_url.rstrip('/')}/client-api/app/ad/config/impl/check"
                 f"?app_id={req.l2.product_id}&config_id={remote_id}"

@@ -82,6 +82,10 @@ class BigoAdapter(BaseNetworkAdapter):
             "Content-Type": "application/json",
         }
 
+    def _browser_storage_state(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("browser_session")
+        return raw if isinstance(raw, dict) else None
+
     async def create_app(self, req: AppCreateRequest, *, via_api: bool = False) -> AppReceipt:
         self._require_write("create_app")
         if via_api or self._allow_api_app_create:
@@ -106,9 +110,17 @@ class BigoAdapter(BaseNetworkAdapter):
                 "coppaOption": 1 if req.coppa else 2,
                 "screenDirection": 1 if req.screen_orientation == 2 else 0,
             },
+            storage_state=self._browser_storage_state(),
             credentials=self.ctx.credentials.get("browser"),
         )
         if not res.ok:
+            if res.error_code in ("browser_handler_not_bound", "session_expired", "captcha_required"):
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                    res.error_message or "BIGO L1 requires manual browser login/GP import",
+                    platform="bigo",
+                    account_id=self.ctx.account_id,
+                )
             raise ValidationBlockedError(res.error_message or "BIGO browser create_app failed")
         raw_status = str(res.data.get("status") or "1")
         return AppReceipt(
@@ -174,12 +186,36 @@ class BigoAdapter(BaseNetworkAdapter):
                 json=body,
             )
             data = resp.json()
-            if data.get("code") not in (0, 200, "0", "200", 100, "100"):
+            code = str(data.get("code") or "")
+            status_val = data.get("status")
+            msg = str(data.get("msg") or "")
+            if code == "105" and "audit" in msg.lower():
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BIGO_APP_REVIEW,
+                    f"BIGO app {req.external_app_id} is under review ({msg}); resume after approval",
+                    platform="bigo",
+                    account_id=self.ctx.account_id,
+                    details={"app_id": req.external_app_id, "code": code, "msg": msg},
+                )
+            if (status_val is not None and status_val != 0) or data.get("code") not in (
+                0,
+                200,
+                "0",
+                "200",
+                100,
+                "100",
+            ):
                 raise ValidationBlockedError(f"BIGO slot/add error: {data}")
-            info = data.get("data") or {}
+            raw_info = data.get("result")
+            if not isinstance(raw_info, dict):
+                raw_info = data.get("data")
+            info = raw_info if isinstance(raw_info, dict) else {}
+            slot_code = str(info.get("slotCode") or info.get("slot_id") or "").strip()
+            if not slot_code:
+                raise ValidationBlockedError(f"BIGO slot/add returned empty slotCode: {data}")
             return PlacementReceipt(
                 platform="bigo",
-                external_id=str(info.get("slotCode") or info.get("slot_id") or ""),
+                external_id=slot_code,
                 name=req.name,
                 ad_format=req.ad_format,
             )

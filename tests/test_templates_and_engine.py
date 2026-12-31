@@ -103,7 +103,7 @@ async def test_parallel_tools_and_l3_with_scoped_blocker_isolation(tmp_path: Pat
     plan = planner.create_plan(
         mode="create",
         apps=[{"package_name": "com.example.parallel", "product_id": "92001", "category": "regular_game"}],
-        mediation_platforms=["max"],
+        mediation_platforms=["topon"],
         networks=["bigo", "mintegral"],
     )
     assert plan["gate"] == "gate_0_single_confirm"
@@ -157,6 +157,94 @@ async def test_parallel_tools_and_l3_with_scoped_blocker_isolation(tmp_path: Pat
     assert steps[("tools", "tools_engine")] == "ok"
     assert steps[("l3", "mintegral")] == "ok"
     assert steps[("l3", "bigo")] == "waiting_human"
+
+
+@pytest.mark.asyncio
+async def test_max_strict_six_step_pipeline_order(tmp_path: Path) -> None:
+    db = Database(tmp_path / "aumo.db")
+    db.ensure_initialized()
+    planner = ExecutionPlanner(db, ExternalYamlConfig(default_regular_game_profile="reg-alpha"))
+    plan = planner.create_plan(
+        mode="create",
+        apps=[{"package_name": "com.example.maxsix", "product_id": "92002", "category": "regular_game"}],
+        mediation_platforms=["max"],
+        networks=["mintegral", "unity"],
+    )
+    planner.confirm_plan(plan["plan_id"])
+
+    events: list[tuple[str, str, str]] = []
+    completed_callbacks: list[tuple[str, str]] = []
+    tools_done = False
+
+    async def l1_step(step: dict[str, Any], _l2: L2PlacementsReady | None) -> dict[str, Any]:
+        plat = str(step["platform"])
+        events.append(("start", "l1", plat))
+        if plat != "max":
+            assert tools_done is True, "Step 4 network L1 started before Step 3 Tools finished"
+        await asyncio.sleep(0.01)
+        events.append(("end", "l1", plat))
+        return {"external_app_id": f"app-{plat}"}
+
+    async def l2_step(step: dict[str, Any], _l2: L2PlacementsReady | None) -> dict[str, Any]:
+        plat = str(step["platform"])
+        events.append(("start", "l2", plat))
+        await asyncio.sleep(0.01)
+        events.append(("end", "l2", plat))
+        return {
+            "units": {"inter_old": "u-int-old"},
+            "copyable_units_block": "unit_int_old\nu-int-old",
+        }
+
+    async def tools_step(step: dict[str, Any], l2: L2PlacementsReady | None) -> dict[str, Any]:
+        nonlocal tools_done
+        assert l2 is not None and l2.l2_units_by_role["inter_old"] == "u-int-old"
+        events.append(("start", "tools", str(step["platform"])))
+        await asyncio.sleep(0.02)
+        tools_done = True
+        events.append(("end", "tools", str(step["platform"])))
+        return {"remote_config_id": "rc-max-1"}
+
+    async def l3_step(step: dict[str, Any], _l2: L2PlacementsReady | None) -> dict[str, Any]:
+        plat = str(step["platform"])
+        assert tools_done is True, f"Step 5/6 L3 ({plat}) started before Step 3 Tools finished"
+        events.append(("start", "l3", plat))
+        await asyncio.sleep(0.01)
+        events.append(("end", "l3", plat))
+        return {"bound": True}
+
+    def on_complete(step: dict[str, Any], _receipt: dict[str, Any]) -> None:
+        completed_callbacks.append((str(step["layer"]), str(step["platform"])))
+
+    runner = ExecutionRunner(
+        db,
+        hooks=ExecutionHooks(
+            l1_handler=l1_step,
+            l2_handler=l2_step,
+            tools_handler=tools_step,
+            l3_handler=l3_step,
+            on_step_complete=on_complete,
+        ),
+    )
+    summary = await runner.execute_plan(plan["plan_id"])
+    assert summary["status"] == "completed"
+    assert summary["copyable_outputs"] == [
+        {
+            "type": "max_units",
+            "package_name": "com.example.maxsix",
+            "copyable_units_block": "unit_int_old\nu-int-old",
+        }
+    ]
+    assert ("l2", "max") in completed_callbacks
+
+    idx = {ev: i for i, ev in enumerate(events)}
+    # Strict 6-step ordering:
+    # 1. l1 max -> 2. l2 max -> 3. tools_engine -> 4. l1 networks -> 5. l3 networks -> 6. l3 max
+    assert idx[("end", "l1", "max")] < idx[("start", "l2", "max")]
+    assert idx[("end", "l2", "max")] < idx[("start", "tools", "tools_engine")]
+    for net in ("mintegral", "unity"):
+        assert idx[("end", "tools", "tools_engine")] < idx[("start", "l1", net)]
+        assert idx[("end", "l1", net)] < idx[("start", "l3", net)]
+        assert idx[("end", "l3", net)] < idx[("start", "l3", "max")]
 
 
 def test_full_cli_plan_confirm_and_write_guard(tmp_path: Path, monkeypatch: object) -> None:

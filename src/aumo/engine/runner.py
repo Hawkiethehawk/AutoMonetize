@@ -24,6 +24,7 @@ from aumo.storage.db import Database, utc_now_iso
 from aumo.storage.repositories import AppRepo, AuditRepo, RunRepo
 
 StepCallback = Callable[[dict[str, Any], L2PlacementsReady | None], Awaitable[dict[str, Any]]]
+StepCompleteCallback = Callable[[dict[str, Any], dict[str, Any]], None]
 
 
 class ExecutionHooks:
@@ -37,12 +38,14 @@ class ExecutionHooks:
         tools_handler: StepCallback | None = None,
         l3_handler: StepCallback | None = None,
         reconcile_handler: StepCallback | None = None,
+        on_step_complete: StepCompleteCallback | None = None,
     ) -> None:
         self.l1_handler = l1_handler
         self.l2_handler = l2_handler
         self.tools_handler = tools_handler
         self.l3_handler = l3_handler
         self.reconcile_handler = reconcile_handler
+        self.on_step_complete = on_step_complete
 
 
 async def _default_noop(step: dict[str, Any], l2: L2PlacementsReady | None) -> dict[str, Any]:
@@ -105,9 +108,43 @@ class ExecutionRunner:
         def _budget_exceeded() -> bool:
             return deadline is not None and time.monotonic() >= deadline
 
+        def _collect_copyable_outputs() -> list[dict[str, Any]]:
+            outputs: list[dict[str, Any]] = []
+            for st in self._run_repo.list_steps(plan_id):
+                if st.get("status") != "ok":
+                    continue
+                try:
+                    rcpt = json.loads(str(st.get("receipt_json") or "{}"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rcpt, dict):
+                    continue
+                layer = str(st.get("layer") or "")
+                plat = str(st.get("platform") or "")
+                pkg_name = str(st.get("app_package") or "")
+                if layer == "l2" and plat == "max" and rcpt.get("copyable_units_block"):
+                    outputs.append(
+                        {
+                            "type": "max_units",
+                            "package_name": pkg_name,
+                            "copyable_units_block": str(rcpt["copyable_units_block"]),
+                        }
+                    )
+                elif layer == "l1" and plat == "admob":
+                    admob_id = str(rcpt.get("admob_app_id") or rcpt.get("external_app_id") or "").strip()
+                    if admob_id:
+                        outputs.append(
+                            {
+                                "type": "admob_app_id",
+                                "package_name": pkg_name,
+                                "admob_app_id": admob_id,
+                            }
+                        )
+            return outputs
+
         def _yield_slice(blockers: list[dict[str, Any]]) -> dict[str, Any]:
             snap = self.progress_snapshot(plan_id)
-            slice_summary = {
+            slice_summary: dict[str, Any] = {
                 "plan_id": plan_id,
                 "status": "in_progress",
                 "should_report_progress": True,
@@ -116,6 +153,9 @@ class ExecutionRunner:
                 "blocker_count": len(blockers),
                 "blockers": blockers,
             }
+            copyable = _collect_copyable_outputs()
+            if copyable:
+                slice_summary["copyable_outputs"] = copyable
             ts = utc_now_iso()
             with self._db.transaction() as conn:
                 conn.execute(
@@ -155,6 +195,8 @@ class ExecutionRunner:
             )
 
             steps = [s for s in self._run_repo.list_steps(plan_id) if s["app_package"] == pkg]
+            agg_names = {"topon", "admob", "max"}
+            is_max_pipeline = bool(meds) and all(m.lower() == "max" for m in meds)
             l1_steps = [s for s in steps if s["layer"] == "l1" and (not allow_layers or "l1" in allow_layers)]
             l2_steps = [s for s in steps if s["layer"] == "l2" and (not allow_layers or "l2" in allow_layers)]
             tools_steps = [s for s in steps if s["layer"] == "tools" and (not allow_layers or "tools" in allow_layers)]
@@ -166,11 +208,136 @@ class ExecutionRunner:
                 and (not allow_nets or str(s["platform"]).lower() in allow_nets)
             ]
 
-            # L1: parallel aggregator + network app creation
+            if is_max_pipeline:
+                plan_agg_names = {m.lower() for m in meds}
+                l1_agg_steps = [s for s in l1_steps if str(s["platform"]).lower() in plan_agg_names]
+                l1_net_steps = [
+                    s
+                    for s in l1_steps
+                    if str(s["platform"]).lower() not in plan_agg_names
+                    and (not allow_nets or str(s["platform"]).lower() in allow_nets)
+                ]
+                l3_net_steps = [s for s in l3_steps if str(s["platform"]).lower() not in plan_agg_names]
+                l3_agg_steps = [s for s in l3_steps if str(s["platform"]).lower() in plan_agg_names]
+
+                # Step 1: MAX L1 app
+                platform_apps: dict[str, PlatformAppInfo] = {}
+                if l1_agg_steps:
+                    l1_agg_outcomes = await asyncio.gather(
+                        *[self._run_step(plan_id, s, self._hooks.l1_handler or _default_noop, None) for s in l1_agg_steps]
+                    )
+                    for s, out in zip(l1_agg_steps, l1_agg_outcomes, strict=True):
+                        if out["status"] == "waiting_human":
+                            all_blockers.append(out)
+                        elif out["status"] == "uncertain":
+                            has_uncertain = True
+                        elif s["platform"] in agg_names:
+                            rcpt = out.get("receipt") or {}
+                            platform_apps[s["platform"]] = PlatformAppInfo(
+                                platform=AggregatorId(s["platform"]),
+                                app_id=str(rcpt.get("external_app_id") or pkg),
+                                app_key=str(rcpt.get("app_key") or ""),
+                            )
+
+                # Step 2: MAX L2 ad units
+                if _budget_exceeded() and any(
+                    s["status"] != "ok" for s in l2_steps + tools_steps + l1_net_steps + l3_steps
+                ):
+                    return _yield_slice(all_blockers)
+                l2_outcomes = await asyncio.gather(
+                    *[self._run_step(plan_id, s, self._hooks.l2_handler or _default_noop, None) for s in l2_steps]
+                )
+                l2_units_by_role: dict[str, str] = {}
+                for _s, out in zip(l2_steps, l2_outcomes, strict=True):
+                    if out["status"] == "waiting_human":
+                        all_blockers.append(out)
+                    elif out["status"] == "uncertain":
+                        has_uncertain = True
+                    else:
+                        units = (out.get("receipt") or {}).get("units") or {}
+                        if isinstance(units, dict):
+                            l2_units_by_role.update({str(k): str(v) for k, v in units.items()})
+
+                agg_enums = [AggregatorId(m) for m in meds if m in agg_names]
+                l2_contract = L2PlacementsReady(
+                    product_id=str(app.get("product_id") or ""),
+                    package_name=pkg,
+                    internal_code=str(app.get("internal_code") or ""),
+                    mediation_platforms=agg_enums,
+                    platform_apps=platform_apps,
+                    l2_units_by_role=l2_units_by_role,
+                    market_platforms=list(app.get("market_platforms") or []),
+                )
+
+                # Step 3: Tools Engine config (strictly BEFORE any ad network L1/L3)
+                if _budget_exceeded() and any(
+                    s["status"] != "ok" for s in tools_steps + l1_net_steps + l3_steps
+                ):
+                    return _yield_slice(all_blockers)
+                if tools_steps:
+                    t_outcomes = await asyncio.gather(
+                        *[
+                            self._run_step(plan_id, ts, self._hooks.tools_handler or _default_noop, l2_contract)
+                            for ts in tools_steps
+                        ]
+                    )
+                    for out in t_outcomes:
+                        if out["status"] == "waiting_human":
+                            all_blockers.append(out)
+                        elif out["status"] == "uncertain":
+                            has_uncertain = True
+
+                # Step 4: Ad networks L1 app creation
+                if _budget_exceeded() and any(s["status"] != "ok" for s in l1_net_steps + l3_steps):
+                    return _yield_slice(all_blockers)
+                if l1_net_steps:
+                    n1_outcomes = await asyncio.gather(
+                        *[self._run_step(plan_id, s, self._hooks.l1_handler or _default_noop, None) for s in l1_net_steps]
+                    )
+                    for out in n1_outcomes:
+                        if out["status"] == "waiting_human":
+                            all_blockers.append(out)
+                        elif out["status"] == "uncertain":
+                            has_uncertain = True
+
+                # Step 5: Ad networks L3 placement creation
+                if _budget_exceeded() and any(s["status"] != "ok" for s in l3_steps):
+                    return _yield_slice(all_blockers)
+                if l3_net_steps:
+                    n3_outcomes = await asyncio.gather(
+                        *[
+                            self._run_step(plan_id, ls, self._hooks.l3_handler or _default_noop, l2_contract)
+                            for ls in l3_net_steps
+                        ]
+                    )
+                    for out in n3_outcomes:
+                        if out["status"] == "waiting_human":
+                            all_blockers.append(out)
+                        elif out["status"] == "uncertain":
+                            has_uncertain = True
+
+                # Step 6: Bind ad network placements to MAX ad units
+                if _budget_exceeded() and any(s["status"] != "ok" for s in l3_agg_steps):
+                    return _yield_slice(all_blockers)
+                if l3_agg_steps:
+                    m3_outcomes = await asyncio.gather(
+                        *[
+                            self._run_step(plan_id, ls, self._hooks.l3_handler or _default_noop, l2_contract)
+                            for ls in l3_agg_steps
+                        ]
+                    )
+                    for out in m3_outcomes:
+                        if out["status"] == "waiting_human":
+                            all_blockers.append(out)
+                        elif out["status"] == "uncertain":
+                            has_uncertain = True
+                continue
+
+            # L1: parallel aggregator + network app creation (TopOn / AdMob / Dual)
             l1_outcomes = await asyncio.gather(
                 *[self._run_step(plan_id, s, self._hooks.l1_handler or _default_noop, None) for s in l1_steps]
             )
-            platform_apps: dict[str, PlatformAppInfo] = {}
+            platform_apps = {}
             for s, out in zip(l1_steps, l1_outcomes, strict=True):
                 if out["status"] == "waiting_human":
                     all_blockers.append(out)
@@ -190,7 +357,7 @@ class ExecutionRunner:
             l2_outcomes = await asyncio.gather(
                 *[self._run_step(plan_id, s, self._hooks.l2_handler or _default_noop, None) for s in l2_steps]
             )
-            l2_units_by_role: dict[str, str] = {}
+            l2_units_by_role = {}
             admob_l2_blocked = False
             for s, out in zip(l2_steps, l2_outcomes, strict=True):
                 if out["status"] == "waiting_human":
@@ -308,7 +475,7 @@ class ExecutionRunner:
             if all_blockers
             else "completed"
         )
-        summary = {
+        summary: dict[str, Any] = {
             "plan_id": plan_id,
             "status": final_status,
             "should_report_progress": False,
@@ -317,6 +484,9 @@ class ExecutionRunner:
             "blocker_count": len(all_blockers),
             "blockers": all_blockers,
         }
+        copyable = _collect_copyable_outputs()
+        if copyable:
+            summary["copyable_outputs"] = copyable
         end_now = utc_now_iso()
         with self._db.transaction() as conn:
             conn.execute(
@@ -358,6 +528,8 @@ class ExecutionRunner:
                 status="ok",
                 receipt=receipt,
             )
+            if self._hooks.on_step_complete is not None:
+                self._hooks.on_step_complete(step, receipt)
             return {"status": "ok", "platform": platform, "receipt": receipt}
         except ExternalBlockerError as exc:
             self._run_repo.upsert_step(

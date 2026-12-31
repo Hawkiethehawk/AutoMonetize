@@ -89,6 +89,10 @@ class PangleAdapter(BaseNetworkAdapter):
             kept.append(app)
         return kept
 
+    def _browser_storage_state(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("browser_session")
+        return raw if isinstance(raw, dict) else None
+
     async def create_app(self, req: AppCreateRequest) -> AppReceipt:
         """L1 app creation is permanently locked to Browser for sub-account visibility."""
         self._require_write("create_app")
@@ -102,6 +106,7 @@ class PangleAdapter(BaseNetworkAdapter):
                 "status": 2,
                 "coppa_value": 1 if req.coppa else 0,
             },
+            storage_state=self._browser_storage_state(),
             credentials=self.ctx.credentials.get("browser"),
         )
         if res.error_code == "captcha_required":
@@ -114,6 +119,13 @@ class PangleAdapter(BaseNetworkAdapter):
         if str(res.data.get("code")) == "50007" or res.error_code == "50007":
             raise UncertainStateError("Pangle returned 50007 (async check); reconcile only, never replay")
         if not res.ok:
+            if res.error_code in ("browser_handler_not_bound", "session_expired"):
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                    res.error_message or "Pangle L1 requires manual browser login/app creation",
+                    platform="pangle",
+                    account_id=self.ctx.account_id,
+                )
             raise ValidationBlockedError(res.error_message or "Pangle browser create_app failed")
         return AppReceipt(
             platform="pangle",
@@ -137,14 +149,30 @@ class PangleAdapter(BaseNetworkAdapter):
 
         params: dict[str, Any] = {
             "site_id": req.external_app_id,
+            "package_name": req.package_name,
             "ad_slot_name": req.name,
             "ad_slot_type": slot_type,
             "bidding_type": bidding_type,
         }
         if req.ad_format == AdFormat.APP_OPEN:
             params["render_type"] = req.render_type
+            params["orientation"] = int(req.extra.get("orientation", 1))
+            params["accept_material_type"] = int(req.extra.get("accept_material_type", 3))
+        if req.ad_format == AdFormat.INTERSTITIAL:
+            params["orientation"] = int(req.extra.get("orientation", 1))
+            params["accept_material_type"] = int(req.extra.get("accept_material_type", 3))
+        if req.ad_format == AdFormat.NATIVE:
+            params["render_type"] = 2
+            params["ad_categories"] = list(req.extra.get("ad_categories") or [4])
         if req.ad_format == AdFormat.REWARDED:
-            params.update({"reward_name": "reward", "reward_count": 1, "reward_is_callback": 0})
+            params.update(
+                {
+                    "orientation": int(req.extra.get("orientation", 1)),
+                    "reward_name": "reward",
+                    "reward_count": 1,
+                    "reward_is_callback": 0,
+                }
+            )
         if req.ad_format == AdFormat.BANNER:
             params["ad_size"] = req.extra.get("ad_size", "640x100")
         if bidding_type == 0 and req.floor_usd is not None:
@@ -181,6 +209,7 @@ class PangleAdapter(BaseNetworkAdapter):
             platform="pangle",
             action="create_placement",
             params=params,
+            storage_state=self._browser_storage_state(),
             credentials=self.ctx.credentials.get("browser"),
         )
         if res.error_code == "captcha_required":
@@ -190,9 +219,16 @@ class PangleAdapter(BaseNetworkAdapter):
                 platform="pangle",
                 account_id=self.ctx.account_id,
             )
-        if str(res.data.get("code")) == "50007":
+        if str(res.data.get("code")) == "50007" or res.error_code == "50007":
             raise UncertainStateError("Pangle returned 50007; reconcile only")
         if not res.ok:
+            if res.error_code in ("browser_handler_not_bound", "session_expired"):
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                    res.error_message or "Pangle L2 requires manual browser login/placement creation",
+                    platform="pangle",
+                    account_id=self.ctx.account_id,
+                )
             raise ValidationBlockedError(res.error_message or "Pangle browser create_placement failed")
         return PlacementReceipt(
             platform="pangle",

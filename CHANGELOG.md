@@ -1,5 +1,24 @@
 # 变更记录
 
+## 2026-12-31 维护更新（MAX 6 步流程固化、原生浏览器 Handler 与 AdMob 能力对齐）
+
+- 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-122059`。
+- 本次为非版本对象维护推送，不调整任何版本号；按用户要求通过 `[skip ci]` 跳过 GitHub Actions CI。
+- **实际变更**：
+  - **MAX 6 步默认流水线与即时可复制输出**：将 MAX 聚合编排固化为 `1. MAX App -> 2. MAX Units -> 3. Tools V5 -> 4. Network Apps -> 5. Network Placements -> 6. Bind to MAX`；新增 `format_max_units_copyable_block` 与 `admob_app_id` 即时回执输出、`--confirm-update-remote-ids` 显式原地覆写保护及 L5 可配开关 `organic_only_31000003`（`src/aumo/engine/runner.py`、`src/aumo/engine/wiring.py`、`src/aumo/cli/run_cmd.py`、`src/aumo/platforms/aggregators/max.py`、`src/aumo/templates/models.py`）。
+  - **原生 Python Playwright 浏览器处理器与会话迁移**：新增 `src/aumo/platforms/browser_handlers/{__init__.py,pangle.py,bigo.py}` 并接入 `src/aumo/platforms/browser_runtime.py`，补齐 `src/aumo/storage/migrate_legacy.py` 的加密 `browser_session` 迁移支持（`src/aumo/core/errors.py` 新增 `BROWSER_MANUAL_REQUIRED`）。
+  - **AdMob Mediation 能力对齐与 TSV 导入 CLI**：补齐 `src/aumo/platforms/aggregators/admob.py` 与 `src/aumo/platforms/admob_common.py` 的 5 项协议修复、分页/查重/适配器/中介组与安全重试边界，支持 `ADMOB_BIDDING` 全格式 MAX 绑定，并新增 `aumo admob import-units`（`src/aumo/cli/admob_cmd.py`、`src/aumo/cli/main.py`）。
+  - **线上实测协议对齐**：更新 Tools Engine V5 线格式与 AES-256-GCM 会话读写（`src/aumo/tools_engine/client.py`、`src/aumo/tools_engine/compilers/v5.py`、`src/aumo/tools_engine/session.py`），修复 MAX `ad_network_settings` 数组格式与按名称匹配 L2 回执，对齐 Liftoff 鉴权域名与双行 `app-ads.txt` 提取、Unity 422 回读复用、DT Exchange `appId` 字符串格式、Mintegral `unit_ids` 提取及 BIGO `result` 响应体与审核阻断映射。
+  - **常规游戏模板、文档、CI 与忽略规则**：新增脱敏公开示例模板 `config.example/templates/max-v5-regular-game.example.yaml` 与 `.github/workflows/ci.yml`，更新 `skills/aumo-ops/SKILL.md` 与 `AGENTS.md`，并在 `.gitignore` 新增 `output/` 与 `scripts/`（保留本机运维脚本不入公开仓）。
+  - **测试覆盖**：新增 `tests/platforms/test_admob_mediation.py`、`tests/test_regular_game_consolidation.py`，同步更新 `tests/platforms/test_aggregators.py`、`tests/platforms/test_networks.py`、`tests/test_api_and_webui.py`、`tests/test_e2e_realistic_flows.py`、`tests/test_kettu_efficiency.py`、`tests/test_templates_and_engine.py`、`tests/test_tools_engine.py`。
+- **本次真实验证结果**：
+  - `ruff check src tests`：**All checks passed!**
+  - `mypy src`（`strict = true`）：**Success: no issues found in 79 source files**
+  - `pytest tests/ -q`：**73 passed**（含 `test_admob_mediation.py`、`test_regular_game_consolidation.py`、`test_zero_hardcode.py`）
+  - 推送前 `pytest tests/test_zero_hardcode.py -q`：**1 passed in 0.29s**
+  - 待暂存 38 文件公开安全扫描（排除本地忽略目录）：**0 真实泄露**（仅命中测试占位符 `pub-1234567890123456`）
+  - GitHub Actions CI：按用户要求通过 `[skip ci]` 跳过
+
 ## 2026-12-31 维护更新（公开版 `AGENTS.md` 迁移）
 
 - 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-093258`。

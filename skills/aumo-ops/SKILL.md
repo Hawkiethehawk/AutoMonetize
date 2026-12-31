@@ -14,10 +14,20 @@ description: Use when operating AuMo v2 monetization setup, creating or updating
 3. **单条独立命令**：每次仅执行一条独立 `aumo` 命令，严禁使用命令拼接符或管道符。
 4. **默认不猜凭据**：遇登录过期或缺少凭据时按 CLI 返回的阻塞项交接，不自行回显或索取明文密钥。
 
-## 风险分级门禁
+## 风险分级门禁与即时交付规范
 
-- **纯新建流程**：仅展示一次 **Gate 0 确认卡**（包名、品类、账号组、聚合平台、目标网络、模板蓝图）。用户确认后立即依次执行 `aumo run confirm` 与 `aumo run execute --wait 180`，自动完成 `L1 -> L2 -> (Tools || L3)` 并行推进。
-- **修改 / 删除 / 原地更新**：执行前必须展示结构化 Diff 摘要，确认一次后再放行。
+- **纯新建流程**：仅展示一次 **Gate 0 确认卡**（包名、品类、账号组、聚合平台、目标网络、模板蓝图）。用户确认后立即依次执行 `aumo run confirm` 与 `aumo run execute --wait 180`；其中 **MAX 聚合默认严格按 6 步顺序推进**（`1. MAX 应用 -> 2. MAX 广告单元 -> 3. Tools 参数 -> 4. 广告平台应用 -> 5. 广告平台广告位 -> 6. 绑定到 MAX 广告单元`），TopOn/AdMob 保持 `L1 -> L2 -> (Tools || L3)` 并行推进。
+- **修改 / 删除 / 原地更新**：执行前必须展示结构化 Diff 摘要，确认一次后再放行；Tools Engine 重复配置默认阻断，仅在人工确认后通过 `--confirm-update-remote-ids <ids>` 显式放行原地覆写。
+- **常规游戏 MAX V5 标准流（6 步）**：
+  - `1. MAX 应用 -> 2. MAX 15 单元 -> 3. Tools V5（5 卡 39 位，自然量场景子集由 L5 模板可选开关控制）-> 4. 三方应用 -> 5. 三方广告位 -> 6. 绑定 MAX`；
+  - 完成 `l2 max` 立刻按波次输出可复制双行名称/RID 块（`copyable_units_block`）；完成 `l1 admob` 立刻输出完整 `admob_app_id`（`ca-app-pub-...~...`）；
+  - **Liftoff**：仅建 INTER/REWARD/NATIVE（9 位，不做 APPOPEN）；若遇 `app-ads.txt` 阻断，一次性交付完整两行（`vungle.com` + `liftoff.ai`）；
+  - **Pangle / BIGO**：走内置原生浏览器自动化路径（复用加密库 `browser_session`），遇登录过期或验证码仅交接人工；BIGO 新应用审核中（`status=1`）挂起，过审（`status=2`）后原计划续跑建位；
+  - **AdMob Google Bidding（15 位）**：用户手工建位后粘贴 5 列 TSV 表，单条命令导入并可选增量绑定 MAX：
+
+```text
+aumo admob import-units --package <pkg> --file <tsv_path> --profile <slug> --bind-max --json
+```
 
 ## 固定执行顺序
 

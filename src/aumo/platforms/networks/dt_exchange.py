@@ -142,7 +142,7 @@ class DtExchangeAdapter(BaseNetworkAdapter):
                 f"DT Exchange Management API does not support {req.ad_format.value!r} (Native returns HTTP 409)"
             )
         body: dict[str, Any] = {
-            "appId": int(req.external_app_id) if req.external_app_id.isdigit() else req.external_app_id,
+            "appId": str(req.external_app_id),
             "name": req.name,
             "placementType": dt_type,
             "coppa": bool(req.extra.get("coppa", False)),

@@ -25,7 +25,12 @@ from aumo.platforms.networks.bidmachine import BIDMACHINE_API_BASE, BidMachineAd
 from aumo.platforms.networks.bigo import BIGO_API_BASE, BigoAdapter
 from aumo.platforms.networks.dt_exchange import DT_API_BASE, DtExchangeAdapter
 from aumo.platforms.networks.kwai import KwaiAdapter
-from aumo.platforms.networks.liftoff import LIFTOFF_API_BASE, LiftoffAdapter
+from aumo.platforms.networks.liftoff import (
+    LIFTOFF_API_BASE,
+    LiftoffAdapter,
+    extract_app_ads_missing_line,
+    extract_app_ads_required_lines,
+)
 from aumo.platforms.networks.mintegral import (
     MINTEGRAL_API_BASE,
     MintegralAdapter,
@@ -78,7 +83,7 @@ async def test_mintegral_guards() -> None:
         return_value=httpx.Response(200, json={"code": 200, "data": {"app_id": 11, "app_key": "ak"}})
     )
     pl_route = respx.post(f"{MINTEGRAL_API_BASE}/v2/placement/open_api_create").mock(
-        return_value=httpx.Response(200, json={"code": 200, "data": {"placement_id": 22, "unit_id": 33}})
+        return_value=httpx.Response(200, json={"code": 200, "data": {"placement_id": 22, "unit_ids": [33]}})
     )
     del_order: list[str] = []
     respx.post(f"{MINTEGRAL_API_BASE}/unit/open_api_delete").mock(
@@ -100,7 +105,7 @@ async def test_mintegral_guards() -> None:
             existing_format_count=10,
         )
 
-    await mtg.create_placement(
+    pl_rcpt = await mtg.create_placement(
         PlacementCreateRequest(
             external_app_id="11",
             name="mix",
@@ -109,6 +114,8 @@ async def test_mintegral_guards() -> None:
         )
     )
     assert "mix_format=3" in pl_route.calls[0].request.content.decode()
+    assert pl_rcpt.external_id == "22"
+    assert pl_rcpt.external_secondary_id == "33"
 
     await mtg.delete_placement_cascade(placement_id="22", unit_ids=["33"])
     assert del_order == ["unit", "placement"]
@@ -188,21 +195,48 @@ async def test_bigo_api_app_banned_review_and_native_fields() -> None:
     assert exc_info.value.kind == ExternalBlockerKind.BIGO_APP_REVIEW
 
     slot_route = respx.post(f"{BIGO_API_BASE}/open/slot/add").mock(
-        return_value=httpx.Response(200, json={"code": 100, "data": {"slotCode": "s-1"}})
+        return_value=httpx.Response(200, json={"status": 0, "code": "100", "result": {"slotCode": "b1-s1"}})
     )
-    await bigo.create_placement(
+    pl_rcpt = await bigo.create_placement(
         PlacementCreateRequest(external_app_id="b1", name="nat", ad_format=AdFormat.NATIVE, bidding=True),
         app_status="2",
     )
+    assert pl_rcpt.external_id == "b1-s1"
     sent = json.loads(slot_route.calls[0].request.content.decode())
     assert sent["adSpecification"] == [1, 2]
     assert sent["videoAutoReplay"] == 2
+
+    # Legacy `data` envelope fallback still works cleanly.
+    respx.post(f"{BIGO_API_BASE}/open/slot/add").mock(
+        return_value=httpx.Response(200, json={"code": 100, "data": {"slotCode": "b1-s2"}})
+    )
+    pl_rcpt2 = await bigo.create_placement(
+        PlacementCreateRequest(external_app_id="b1", name="int", ad_format=AdFormat.INTERSTITIAL, bidding=True),
+        app_status="2",
+    )
+    assert pl_rcpt2.external_id == "b1-s2"
+
+    # BIGO code=105 app-auditing error maps cleanly to BIGO_APP_REVIEW blocker.
+    respx.post(f"{BIGO_API_BASE}/open/slot/add").mock(
+        return_value=httpx.Response(
+            200,
+            json={"status": -1, "code": "105", "msg": "app auditing|app audit fail, cannot create slot"},
+        )
+    )
+    with pytest.raises(ExternalBlockerError) as audit_exc:
+        await bigo.create_placement(
+            PlacementCreateRequest(external_app_id="b1", name="rw", ad_format=AdFormat.REWARDED, bidding=True),
+            app_status="2",
+        )
+    assert audit_exc.value.kind == ExternalBlockerKind.BIGO_APP_REVIEW
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_liftoff_app_ads_body_category_cap_and_okta_otp() -> None:
-    respx.get(f"{LIFTOFF_API_BASE}/v2/auth").mock(return_value=httpx.Response(200, json={"token": "jwt"}))
+    from aumo.platforms.networks.liftoff import LIFTOFF_AUTH_BASE
+
+    respx.get(f"{LIFTOFF_AUTH_BASE}/v2/auth").mock(return_value=httpx.Response(200, json={"token": "jwt"}))
     respx.post(f"{LIFTOFF_API_BASE}/api/v1/applications").mock(
         return_value=httpx.Response(400, text="Missing app-ads.txt line: vungle.com, pub123, DIRECT, c123")
     )
@@ -212,7 +246,21 @@ async def test_liftoff_app_ads_body_category_cap_and_okta_otp() -> None:
     with pytest.raises(ExternalBlockerError) as exc_info:
         await lo.create_app(AppCreateRequest(package_name="com.example.l", app_name="L", category="Puzzle"))
     assert exc_info.value.kind == ExternalBlockerKind.LIFTOFF_APP_ADS_TXT
-    assert "vungle.com, pub123, DIRECT" in exc_info.value.message
+    assert "vungle.com, pub123, DIRECT, c123" in exc_info.value.message
+    assert "liftoff.ai, pub123, DIRECT, c123" in exc_info.value.message
+    assert exc_info.value.details["app_ads_required_lines"] == [
+        "vungle.com, pub123, DIRECT, c123",
+        "liftoff.ai, pub123, DIRECT, c123",
+    ]
+
+    # Symmetric: extracting only `liftoff.ai` also returns both complete lines.
+    assert extract_app_ads_required_lines("Missing: liftoff.ai, pub999, DIRECT, tag999") == [
+        "vungle.com, pub999, DIRECT, tag999",
+        "liftoff.ai, pub999, DIRECT, tag999",
+    ]
+    assert extract_app_ads_missing_line("Missing: liftoff.ai, pub999, DIRECT, tag999") == (
+        "vungle.com, pub999, DIRECT, tag999\nliftoff.ai, pub999, DIRECT, tag999"
+    )
 
     with pytest.raises(ExternalBlockerError) as cap_exc:
         await lo.create_placement(

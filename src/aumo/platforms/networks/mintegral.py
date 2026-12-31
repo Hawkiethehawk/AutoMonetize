@@ -173,10 +173,20 @@ class MintegralAdapter(BaseNetworkAdapter):
             resp = await client.post(f"{MINTEGRAL_API_BASE}/v2/placement/open_api_create", data=body)
             data = self._check_response(resp.json(), context="create_placement")
             info = data.get("data") or {}
+            raw_unit_ids = info.get("unit_ids")
+            resolved_unit_id = ""
+            if isinstance(raw_unit_ids, list) and raw_unit_ids:
+                resolved_unit_id = str(raw_unit_ids[0])
+            elif info.get("unit_id") is not None:
+                resolved_unit_id = str(info.get("unit_id"))
+            if req.bidding and not resolved_unit_id:
+                raise ValidationBlockedError(
+                    f"Mintegral create_placement returned empty unit_ids/unit_id for bidding placement {req.name!r}"
+                )
             return PlacementReceipt(
                 platform="mintegral",
                 external_id=str(info.get("placement_id") or ""),
-                external_secondary_id=str(info.get("unit_id") or ""),
+                external_secondary_id=resolved_unit_id,
                 name=req.name,
                 ad_format=req.ad_format,
                 mix_format=req.mix_format,

@@ -57,9 +57,12 @@ def _make_settings(tmp_path: Path, *, api_token: str = "") -> AumoSettings:
         ),
         encoding="utf-8",
     )
+    session_file = tmp_path / "data" / "tools-engine-session.enc"
     (config_dir / "aumo.yaml").write_text(
         f"""
 instance_name: "test-aumo"
+tools_engine:
+  session_file: "{session_file.as_posix()}"
 monety:
   analytics_db_path: "{analytics_db.as_posix()}"
   monitors_dir: "{monitors_dir.as_posix()}"

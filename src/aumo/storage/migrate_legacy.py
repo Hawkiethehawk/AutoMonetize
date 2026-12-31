@@ -289,6 +289,7 @@ class LegacyMigrator:
         ]
         legacy_platforms: dict[int, str] = {}
         account_creds_rows: list[tuple[int, bytes, str]] = []
+        account_session_rows: list[tuple[int, bytes, str]] = []
         if _table_exists(conn, "accounts"):
             acct_cols = {
                 str(r["name"]) for r in conn.execute("PRAGMA table_info(accounts);").fetchall()
@@ -305,6 +306,11 @@ class LegacyMigrator:
             else:
                 for r in conn.execute("SELECT id, platform FROM accounts;").fetchall():
                     legacy_platforms[int(r["id"])] = str(r["platform"])
+            if "session" in acct_cols:
+                for r in conn.execute(
+                    "SELECT id, platform, session FROM accounts WHERE deleted_at IS NULL AND session IS NOT NULL;"
+                ).fetchall():
+                    account_session_rows.append((int(r["id"]), bytes(r["session"]), str(r["platform"])))
 
         for table, col, target_kind in secret_sources:
             if not _table_exists(conn, table):
@@ -387,6 +393,27 @@ class LegacyMigrator:
                     except Exception as exc:
                         summary.warnings.append(
                             f"Could not decrypt accounts.credentials for legacy account {old_aid}: {type(exc).__name__}"
+                        )
+
+        # 2c. Saved browser sessions (`accounts.session` -> `secret_kind='browser_session'`)
+        if account_session_rows:
+            summary.secrets_found += len(account_session_rows)
+            if not dry_run and self._account_repo is not None:
+                for old_aid, blob_val, plat in account_session_rows:
+                    new_aid = legacy_id_to_new.get(old_aid)
+                    if new_aid is None:
+                        continue
+                    try:
+                        raw_plain = self._decryptor.unprotect(blob_val, f"browser/{old_aid}/{plat}")
+                        decoded = raw_plain.decode("utf-8")
+                        payload = json.loads(decoded)
+                        if not isinstance(payload, dict):
+                            raise ValueError("Browser session payload must be a JSON object")
+                        self._account_repo.put_secret(new_aid, "browser_session", payload)
+                        summary.secrets_migrated += 1
+                    except Exception as exc:
+                        summary.warnings.append(
+                            f"Could not decrypt accounts.session for legacy account {old_aid}: {type(exc).__name__}"
                         )
 
         # 3. Apps (apps.payload is JSON text)

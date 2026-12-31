@@ -5,6 +5,7 @@ from __future__ import annotations
 import typer
 
 from aumo.cli.account_cmd import account_app, profile_app
+from aumo.cli.admob_cmd import admob_app
 from aumo.cli.domain_cmds import app_cmd, mediation_app, placement_app, tools_app
 from aumo.cli.monety_cmd import monety_app
 from aumo.cli.run_cmd import run_app
@@ -24,6 +25,7 @@ app.add_typer(app_cmd, name="app")
 app.add_typer(placement_app, name="placement")
 app.add_typer(mediation_app, name="mediation")
 app.add_typer(tools_app, name="tools")
+app.add_typer(admob_app, name="admob")
 app.add_typer(run_app, name="run")
 app.add_typer(monety_app, name="monety")
 

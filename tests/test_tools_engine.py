@@ -102,11 +102,14 @@ def test_v3_v4_v5_compilers_and_structural_invariants() -> None:
     )
     v5_payload = reg.get(5).compile_payload(v5_req)
     pj = v5_payload["param_json"]
-    assert pj["group_by_type"] == 0 and pj["country_codes"] == [] and pj["new_user_type"] == 0
+    assert v5_payload["group_by_type"] == 0 and v5_payload["country_codes"] == [] and v5_payload["new_user_type"] == 0
     assert pj["platforms"] == [{"platform_name": "max", "appid": "com.example.maxgame", "ak": "sdk-key-1"}]
     anchors = [s for s in pj["spaces"] if s["space_id"].startswith("31000006-")]
     assert len(anchors) == 2
-    assert all("space_type" not in a and len(a["rid"]) == 1 for a in anchors)
+    assert all("space_type" not in a and len(a["rid"]) == 1 and "ctl" in a for a in anchors)
+    ref_row = next(s for s in pj["spaces"] if s["space_id"] == "31000006")
+    assert ref_row["space_type"] == "ref"
+    assert ref_row["rid"] == [{"rid_id": "31000006-1"}, {"rid_id": "31000006-2"}]
     native_card = next(s for s in pj["spaces"] if s["space_id"] == "49000001")
     assert native_card["space_type"] == " "
 
@@ -249,3 +252,23 @@ async def test_tools_client_pagination_timeout_and_extensibility() -> None:
     reg = build_default_tools_registry()
     reg.register(_V6Stub())
     assert 6 in reg.supported_versions()
+
+
+def test_tools_session_aes_gcm_roundtrip_and_wrong_aad(tmp_path: Any) -> None:
+    from aumo.core.crypto import build_secrets_provider, generate_master_key_b64
+    from aumo.core.errors import CryptoError
+    from aumo.tools_engine.session import (
+        load_tools_session,
+        load_tools_session_token,
+        save_tools_session,
+    )
+
+    secrets = build_secrets_provider("env", generate_master_key_b64())
+    session_path = tmp_path / "tools-engine-session.enc"
+    save_tools_session(session_path, {"token": "tok-abc", "version": 2}, secrets)
+    raw = session_path.read_text(encoding="utf-8")
+    assert "tok-abc" not in raw
+    assert load_tools_session_token(session_path, secrets) == "tok-abc"
+    assert load_tools_session(session_path, secrets)["version"] == 2
+    with pytest.raises(CryptoError):
+        load_tools_session_token(session_path, secrets, aad="wrong-aad")

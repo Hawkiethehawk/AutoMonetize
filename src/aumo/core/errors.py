@@ -23,6 +23,7 @@ class ExternalBlockerKind(StrEnum):
     LIFTOFF_OKTA_OTP = "liftoff_okta_otp"
     PANGLE_CAPTCHA = "pangle_captcha"
     TOOLS_FEISHU_QR = "tools_feishu_qr"
+    BROWSER_MANUAL_REQUIRED = "browser_manual_required"
     CREDENTIAL_INVALID = "credential_invalid"
     PLATFORM_QUOTA_EXCEEDED = "platform_quota_exceeded"
 

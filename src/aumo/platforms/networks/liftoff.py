@@ -32,8 +32,13 @@ from aumo.platforms.base import (
 from aumo.platforms.browser_runtime import BrowserDriver, PlaywrightBrowserDriver
 
 LIFTOFF_API_BASE = "https://publisher-api.vungle.com"
+LIFTOFF_AUTH_BASE = "https://auth-api.vungle.com"
 LIFTOFF_MAX_PLACEMENTS_PER_APP = 20
-_APP_ADS_LINE_RE = re.compile(r"([a-z0-9.-]+\.[a-z]{2,},\s*[A-Za-z0-9_-]+,\s*DIRECT[^\r\n\"']*)", re.I)
+_APP_ADS_LINE_RE = re.compile(
+    r"([a-z0-9.-]+\.[a-z]{2,},\s*[A-Za-z0-9_-]+,\s*DIRECT[^\r\n\"'{}\[\]]*)",
+    re.I,
+)
+_LIFTOFF_APP_ADS_DOMAINS: tuple[str, str] = ("vungle.com", "liftoff.ai")
 
 
 def normalize_liftoff_category(raw_category: str) -> str:
@@ -44,13 +49,40 @@ def normalize_liftoff_category(raw_category: str) -> str:
     return "Non-Gaming"
 
 
-def extract_app_ads_missing_line(body_text: str) -> str:
-    """Extract missing `app-ads.txt` DIRECT line from HTTP 400 response body (<= 8 KiB)."""
+def extract_app_ads_required_lines(body_text: str) -> list[str]:
+    """Extract required `app-ads.txt` DIRECT lines, always completing both `vungle.com` and `liftoff.ai`."""
     clipped = body_text[:8192]
-    m = _APP_ADS_LINE_RE.search(clipped)
-    if m:
-        return m.group(1).strip()
-    return clipped.strip()
+    matches = _APP_ADS_LINE_RE.findall(clipped)
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    def _add(line: str) -> None:
+        cleaned = line.strip().rstrip(".,;")
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            lines.append(cleaned)
+
+    for raw in matches:
+        cleaned = raw.strip().rstrip(".,;")
+        if "," not in cleaned:
+            continue
+        domain_part, rest = cleaned.split(",", 1)
+        domain = domain_part.strip().lower()
+        if domain in _LIFTOFF_APP_ADS_DOMAINS:
+            for req_domain in _LIFTOFF_APP_ADS_DOMAINS:
+                _add(f"{req_domain},{rest}")
+        else:
+            _add(cleaned)
+    return lines
+
+
+def extract_app_ads_missing_line(body_text: str) -> str:
+    """Extract missing `app-ads.txt` DIRECT line(s) from HTTP 400 response body (<= 8 KiB)."""
+    required = extract_app_ads_required_lines(body_text)
+    if required:
+        return "\n".join(required)
+    return body_text[:8192].strip()
 
 
 class LiftoffAdapter(BaseNetworkAdapter):
@@ -80,8 +112,14 @@ class LiftoffAdapter(BaseNetworkAdapter):
         self._browser: BrowserDriver = browser_driver or PlaywrightBrowserDriver()
 
     async def _refresh_jwt(self, client: Any) -> CachedSession:
-        api_key = str(self.ctx.credentials.get("api_key") or self.ctx.credentials.get("x_api_key") or "")
-        resp = await client.get(f"{LIFTOFF_API_BASE}/v2/auth", headers={"x-api-key": api_key})
+        raw_api_key = self.ctx.credentials.get("api_key")
+        api_key = str(
+            (raw_api_key if isinstance(raw_api_key, str) else "")
+            or self.ctx.credentials.get("secret_token")
+            or self.ctx.credentials.get("x_api_key")
+            or ""
+        )
+        resp = await client.get(f"{LIFTOFF_AUTH_BASE}/v2/auth", headers={"x-api-key": api_key})
         if resp.status_code != 200:
             raise ExternalBlockerError(
                 ExternalBlockerKind.CREDENTIAL_INVALID,
@@ -119,13 +157,17 @@ class LiftoffAdapter(BaseNetworkAdapter):
                 if resp.status_code == 401:
                     raise SessionExpiredError("Liftoff JWT expired")
                 if resp.status_code == 400:
-                    evidence = extract_app_ads_missing_line(resp.text)
+                    required_lines = extract_app_ads_required_lines(resp.text)
+                    evidence = "\n".join(required_lines) if required_lines else extract_app_ads_missing_line(resp.text)
                     raise ExternalBlockerError(
                         ExternalBlockerKind.LIFTOFF_APP_ADS_TXT,
                         f"Liftoff rejected app (likely missing app-ads.txt): {evidence}",
                         platform="liftoff",
                         account_id=self.ctx.account_id,
-                        details={"app_ads_evidence": evidence},
+                        details={
+                            "app_ads_evidence": evidence,
+                            "app_ads_required_lines": required_lines,
+                        },
                     )
                 if resp.status_code >= 400:
                     raise ValidationBlockedError(f"Liftoff HTTP {resp.status_code}: {resp.text[:300]}")
@@ -147,6 +189,10 @@ class LiftoffAdapter(BaseNetworkAdapter):
         finally:
             if owns:
                 await client.aclose()
+
+    def _browser_storage_state(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("browser_session")
+        return raw if isinstance(raw, dict) else None
 
     async def create_placement(
         self,
@@ -177,6 +223,7 @@ class LiftoffAdapter(BaseNetworkAdapter):
                     "switch_label": "In-App Bidding",
                     "okta_auto_send_otp": True,
                 },
+                storage_state=self._browser_storage_state(),
                 credentials=self.ctx.credentials.get("browser"),
             )
             if res.error_code == "MFA_REQUIRED":
@@ -187,6 +234,13 @@ class LiftoffAdapter(BaseNetworkAdapter):
                     account_id=self.ctx.account_id,
                 )
             if not res.ok:
+                if res.error_code == "browser_handler_not_bound":
+                    raise ExternalBlockerError(
+                        ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                        res.error_message or "Liftoff appopen requires manual browser creation",
+                        platform="liftoff",
+                        account_id=self.ctx.account_id,
+                    )
                 raise ValidationBlockedError(res.error_message or "Liftoff appopen GraphQL failed")
             return PlacementReceipt(
                 platform="liftoff",
@@ -248,6 +302,7 @@ class LiftoffAdapter(BaseNetworkAdapter):
             platform="liftoff",
             action="graphql_update_placement",
             params={"referenceID": reference_id, "status": "Active", "isHBParticipation": True},
+            storage_state=self._browser_storage_state(),
             credentials=self.ctx.credentials.get("browser"),
         )
         if not res.ok:

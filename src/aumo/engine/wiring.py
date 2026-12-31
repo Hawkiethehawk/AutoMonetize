@@ -15,7 +15,7 @@ import httpx
 
 from aumo.auth.middleware import AuthMiddleware
 from aumo.core.config import ExternalYamlConfig
-from aumo.core.errors import ValidationBlockedError
+from aumo.core.errors import ExternalBlockerError, ExternalBlockerKind, ValidationBlockedError
 from aumo.core.models import (
     AdFormat,
     AggregatorId,
@@ -24,9 +24,9 @@ from aumo.core.models import (
     PlatformAppInfo,
 )
 from aumo.core.rate_limit import RateLimiter, TokenBucketRateLimiter
-from aumo.engine.runner import ExecutionHooks
+from aumo.engine.runner import ExecutionHooks, StepCompleteCallback
 from aumo.platforms.aggregators.admob import AdMobAdapter
-from aumo.platforms.aggregators.max import MaxAdapter
+from aumo.platforms.aggregators.max import MaxAdapter, format_max_units_copyable_block
 from aumo.platforms.aggregators.topon import TopOnAdapter
 from aumo.platforms.base import (
     AdapterContext,
@@ -59,7 +59,11 @@ from aumo.storage.repositories import AccountRepo, AppRepo, AssetRepo, ProfileRe
 from aumo.templates.composer import ResolvedBundle, TemplateComposer
 from aumo.templates.models import L2PlacementSpec, TemplateBundleSpec
 from aumo.tools_engine.client import ToolsEngineClient
-from aumo.tools_engine.compilers.base import ToolsCompileRequest, ToolsSpaceCard
+from aumo.tools_engine.compilers.base import (
+    ToolsCompileRequest,
+    ToolsSpaceCard,
+    config_identity_tuple,
+)
 
 AGGREGATOR_PLATFORMS = frozenset({"topon", "admob", "max"})
 
@@ -76,6 +80,7 @@ _DEFAULT_NW_FIRM_IDS: dict[str, int] = {
 }
 
 _FORMAT_TO_MAX_KEY_SUFFIX: dict[str, str] = {
+    "admob": "ADMOB_BIDDING",
     "mintegral": "MINTEGRAL_BIDDING",
     "unity": "UNITY_BIDDING",
     "bidmachine": "BIDMACHINE_BIDDING",
@@ -150,12 +155,36 @@ class OrchestratorWiring:
                 "SELECT secret_kind FROM account_secrets WHERE account_id = ?;",
                 (account_id,),
             ).fetchall()
-        for sr in sec_rows:
-            kind = str(sr["secret_kind"])
+        # Process API/token credentials before login_password so API username/password
+        # take precedence over portal credentials on platforms like BidMachine.
+        ordered_kinds = sorted(
+            (str(sr["secret_kind"]) for sr in sec_rows),
+            key=lambda k: (1 if k == "login_password" else 0, k),
+        )
+        for kind in ordered_kinds:
             payload = self._account_repo.get_secret(account_id, kind)
             if not isinstance(payload, dict):
                 continue
+            if kind == "browser_session":
+                creds["browser_session"] = payload
+                continue
+            if kind == "login_password":
+                creds["login_password"] = payload
+                creds.setdefault("browser", payload)
+                creds.setdefault("portal", payload)
+                for k, v in payload.items():
+                    creds.setdefault(k, v)
+                continue
+            if len(payload) == 1:
+                only_val = next(iter(payload.values()))
+                if isinstance(only_val, (str, int, float)):
+                    creds[kind] = str(only_val)
+                    for k, v in payload.items():
+                        creds.setdefault(k, v)
+                    continue
             creds[kind] = payload
+            if kind == "api_key":
+                creds.setdefault("api_credentials", payload)
             for k, v in payload.items():
                 creds.setdefault(k, v)
         return {
@@ -181,6 +210,7 @@ class OrchestratorWiring:
             disabled_platforms=tuple(self._config.platform_policies.disabled_platforms),
         )
         ext_id = str(acct["external_account_id"])
+        creds = dict(acct["credentials"])
         if platform == "topon":
             return TopOnAdapter(
                 ctx,
@@ -190,7 +220,7 @@ class OrchestratorWiring:
         if platform == "admob":
             return AdMobAdapter(
                 ctx,
-                publisher_id=ext_id or "pub-0000000000000000",
+                publisher_id=str(creds.get("publisher_id") or ext_id or "pub-0000000000000000"),
                 enable_v1alpha_google_bidding=bool(meta.get("enable_v1alpha_google_bidding", False)),
             )
         if platform == "max":
@@ -214,17 +244,26 @@ class OrchestratorWiring:
         if platform == "bidmachine":
             return BidMachineAdapter(
                 ctx,
-                source_id=ext_id,
+                source_id=str(creds.get("source_id") or ext_id),
                 max_source_uuid=str(meta.get("max_source_uuid") or ""),
             )
         if platform == "unity":
-            return UnityAdapter(ctx, org_id=ext_id)
+            return UnityAdapter(
+                ctx,
+                org_id=str(creds.get("organization_core_id") or creds.get("org_id") or ext_id),
+            )
         if platform == "dt_exchange":
-            return DtExchangeAdapter(ctx, publisher_id=ext_id)
+            return DtExchangeAdapter(
+                ctx,
+                publisher_id=str(creds.get("publisher_id") or ext_id),
+            )
         if platform == "kwai":
-            return KwaiAdapter(ctx, publisher_id=ext_id)
+            return KwaiAdapter(ctx, publisher_id=str(creds.get("publisher_id") or ext_id))
         if platform == "admob_source":
-            return AdMobSourceAdapter(ctx, publisher_id=ext_id or "pub-0000000000000000")
+            return AdMobSourceAdapter(
+                ctx,
+                publisher_id=str(creds.get("publisher_id") or ext_id or "pub-0000000000000000"),
+            )
         raise ValidationBlockedError(f"Unsupported platform {platform!r}")
 
     # ---------------- Template Bundle Resolution ----------------
@@ -301,13 +340,23 @@ class OrchestratorWiring:
 
     # ---------------- Hook Factory ----------------
 
-    def build_hooks(self, plan_id: str, *, branch_delay_s: float = 0.0) -> ExecutionHooks:
+    def build_hooks(
+        self,
+        plan_id: str,
+        *,
+        branch_delay_s: float = 0.0,
+        confirmed_update_remote_ids: list[str] | None = None,
+        on_step_complete: StepCompleteCallback | None = None,
+    ) -> ExecutionHooks:
         """Build real `ExecutionHooks` scoped to `plan_id`."""
         request = self._load_plan_request(plan_id)
         bundle_key = str(request.get("bundle_key") or "")
         meds = [str(m) for m in (request.get("mediation_platforms") or [])]
         nets = [str(n) for n in (request.get("networks") or [])]
         resolved_bundle, l2_by_agg = self._load_bundle_context(bundle_key)
+        confirmed_remote_ids = [
+            str(rid).strip() for rid in (confirmed_update_remote_ids or []) if str(rid).strip()
+        ]
 
         async def l1_handler(step: dict[str, Any], _l2: L2PlacementsReady | None) -> dict[str, Any]:
             pkg = str(step["app_package"])
@@ -323,12 +372,15 @@ class OrchestratorWiring:
             if existing:
                 row = existing[0]
                 payload = self._parse_asset_payload(row)
-                return {
+                reused_out: dict[str, Any] = {
                     "platform": plat,
                     "external_app_id": str(row["external_id"]),
                     "app_key": str(row["external_secondary_id"] or payload.get("app_key") or ""),
                     "reused": True,
                 }
+                if plat == "admob":
+                    reused_out["admob_app_id"] = str(row["external_id"])
+                return reused_out
 
             acct = self.resolve_account(profile_slug, plat)
             if plat == "max":
@@ -396,13 +448,16 @@ class OrchestratorWiring:
                     "external_secondary_id": str(rcpt.external_secondary_id or ""),
                 },
             )
-            return {
+            created_out: dict[str, Any] = {
                 "platform": plat,
                 "external_app_id": str(rcpt.external_app_id),
                 "app_key": str(rcpt.app_key or ""),
                 "external_secondary_id": str(rcpt.external_secondary_id or ""),
                 "status": str(rcpt.status),
             }
+            if plat == "admob":
+                created_out["admob_app_id"] = str(rcpt.external_app_id)
+            return created_out
 
         async def l2_handler(step: dict[str, Any], _l2: L2PlacementsReady | None) -> dict[str, Any]:
             pkg = str(step["app_package"])
@@ -420,15 +475,40 @@ class OrchestratorWiring:
             existing_by_role = {str(r["asset_role"]): str(r["external_id"]) for r in existing_rows}
 
             if unit_templates and all(t.role in existing_by_role for t in unit_templates):
-                return {"platform": plat, "units": existing_by_role, "reused": True}
+                reused_l2: dict[str, Any] = {"platform": plat, "units": existing_by_role, "reused": True}
+                if plat == "max":
+                    reused_entries: list[tuple[str, str, str]] = []
+                    for r in existing_rows:
+                        r_payload = self._parse_asset_payload(r)
+                        reused_entries.append(
+                            (
+                                str(r["asset_role"]),
+                                str(r_payload.get("name") or r["asset_role"]),
+                                str(r["external_id"]),
+                            )
+                        )
+                    reused_l2["copyable_units_block"] = format_max_units_copyable_block(reused_entries)
+                return reused_l2
             if not unit_templates and existing_by_role:
-                return {"platform": plat, "units": existing_by_role, "reused": True}
+                reused_l2 = {"platform": plat, "units": existing_by_role, "reused": True}
+                if plat == "max":
+                    reused_entries = [
+                        (
+                            str(r["asset_role"]),
+                            str(self._parse_asset_payload(r).get("name") or r["asset_role"]),
+                            str(r["external_id"]),
+                        )
+                        for r in existing_rows
+                    ]
+                    reused_l2["copyable_units_block"] = format_max_units_copyable_block(reused_entries)
+                return reused_l2
 
             l1_rows = self._assets_for_layer(app_id, plat, "l1_app")
             ext_app_id = str(l1_rows[0]["external_id"]) if l1_rows else pkg
             adapter = self.build_adapter(profile_slug, plat)
             acct = self.resolve_account(profile_slug, plat)
 
+            product_id = str(app_entry.get("product_id") or "")
             if plat == "topon":
                 assert isinstance(adapter, TopOnAdapter)
                 units_out: dict[str, str] = dict(existing_by_role)
@@ -438,7 +518,7 @@ class OrchestratorWiring:
                 for tpl in ordered:
                     if tpl.role in units_out:
                         continue
-                    name = tpl.name_template.format(code=code, package=pkg)
+                    name = tpl.name_template.format(code=code, package=pkg, product_id=product_id)
                     req = PlacementCreateRequest(
                         external_app_id=ext_app_id,
                         package_name=pkg,
@@ -469,7 +549,7 @@ class OrchestratorWiring:
                     PlacementCreateRequest(
                         external_app_id=ext_app_id,
                         package_name=pkg,
-                        name=tpl.name_template.format(code=code, package=pkg),
+                        name=tpl.name_template.format(code=code, package=pkg, product_id=product_id),
                         ad_format=tpl.ad_format,
                     )
                     for tpl in unit_templates
@@ -496,7 +576,7 @@ class OrchestratorWiring:
                     PlacementCreateRequest(
                         external_app_id=ext_app_id,
                         package_name=pkg,
-                        name=tpl.name_template.format(code=code, package=pkg),
+                        name=tpl.name_template.format(code=code, package=pkg, product_id=product_id),
                         ad_format=tpl.ad_format,
                         template_size=tpl.template_size,
                     )
@@ -506,20 +586,54 @@ class OrchestratorWiring:
                     package_name=pkg,
                     units=reqs,
                 )
+                rcpt_by_name: dict[str, Any] = {}
+                for rcpt in receipts:
+                    rcpt_name = str(rcpt.name or "").strip()
+                    if not rcpt_name:
+                        raise ValidationBlockedError(
+                            f"MAX api_auto returned unit receipt without name (external_id={rcpt.external_id!r})"
+                        )
+                    if rcpt_name in rcpt_by_name:
+                        raise ValidationBlockedError(
+                            f"MAX api_auto returned duplicate unit name {rcpt_name!r}"
+                        )
+                    rcpt_by_name[rcpt_name] = rcpt
+
+                matched: list[tuple[Any, Any]] = []
+                missing_names: list[str] = []
+                for tpl in unit_templates:
+                    expected_name = tpl.name_template.format(code=code, package=pkg, product_id=product_id)
+                    matched_rcpt = rcpt_by_name.get(expected_name)
+                    if matched_rcpt is None:
+                        missing_names.append(expected_name)
+                        continue
+                    matched.append((tpl, matched_rcpt))
+                if missing_names:
+                    raise ValidationBlockedError(
+                        f"MAX api_auto missing expected unit receipt(s): {', '.join(missing_names)}"
+                    )
+
                 units_out = {}
-                for tpl, rcpt in zip(unit_templates, receipts, strict=True):
+                copyable_entries: list[tuple[str, str, str]] = []
+                for tpl, matched_rcpt in matched:
                     self._asset_repo.upsert_asset(
                         app_id=app_id,
                         platform="max",
                         account_id=int(acct["account_id"]),
                         asset_layer="l2_unit",
                         asset_role=tpl.role,
-                        external_id=rcpt.external_id,
+                        external_id=matched_rcpt.external_id,
                         ad_format=tpl.ad_format.value,
-                        payload={"name": rcpt.name, "template_size": tpl.template_size},
+                        payload={"name": matched_rcpt.name, "template_size": tpl.template_size},
                     )
-                    units_out[tpl.role] = rcpt.external_id
-                return {"platform": "max", "units": units_out, "api_auto_toggled": disabled_waves}
+                    units_out[tpl.role] = matched_rcpt.external_id
+                    copyable_entries.append((tpl.role, str(matched_rcpt.name), str(matched_rcpt.external_id)))
+                return {
+                    "platform": "max",
+                    "units": units_out,
+                    "api_auto_toggled": disabled_waves,
+                    "copyable_units_block": format_max_units_copyable_block(copyable_entries),
+                }
 
             raise ValidationBlockedError(f"Unsupported L2 aggregator {plat!r}")
 
@@ -582,6 +696,10 @@ class OrchestratorWiring:
             tools_specs = list(resolved_bundle.tools_specs) if resolved_bundle is not None else []
             markets = list(app_entry.get("market_platforms") or [""])
             saved_ids: list[str] = []
+            confirmed_remote_set = set(confirmed_remote_ids)
+            existing_remote_configs: list[dict[str, Any]] | None = None
+            if confirmed_remote_set and l2_full.product_id:
+                existing_remote_configs = await self._tools_client.list_ad_configs_for_app(l2_full.product_id)
 
             for tspec in tools_specs:
                 cfg_ver = int(tspec.config_version)
@@ -589,7 +707,7 @@ class OrchestratorWiring:
                 combos: list[tuple[str, int | None]] = []
                 if cfg_ver == 5 and "max" in meds:
                     for m in markets:
-                        if m == "":
+                        if m in ("", "organic"):
                             combos.append(("", None))
                         else:
                             combos.append((m, 68))
@@ -599,11 +717,22 @@ class OrchestratorWiring:
                         combos.append((m, None))
 
                 for market, rule_id in combos:
+                    is_organic_row = market == ""
                     cards: list[ToolsSpaceCard] = []
                     for raw_card in tspec.cards:
+                        raw_space_ids = [str(s) for s in raw_card["space_ids"]]
+                        if (
+                            is_organic_row
+                            and tspec.organic_only_31000003
+                            and str(raw_card["primary_space_id"]) != "31000003"
+                            and "31000003" not in raw_space_ids
+                        ):
+                            continue
                         raw_rids = list(raw_card.get("rid_roles") or [])
                         resolved_rids: list[dict[str, Any]] = []
                         for rr in raw_rids:
+                            if is_organic_row and rr.get("organic") is False:
+                                continue
                             role = str(rr["role"])
                             aud = rr.get("audience")
                             if cfg_ver == 5 and "max" in meds and aud in ("new", "old"):
@@ -646,7 +775,29 @@ class OrchestratorWiring:
                             self._config.tools_engine.exempt_organic_splash_product_ids
                         ),
                     )
-                    res = await self._tools_client.save_or_update(req)
+                    if confirmed_remote_set and existing_remote_configs is not None:
+                        preview_payload, _ = self._tools_client.compile(req)
+                        target_tuple = config_identity_tuple(preview_payload)
+                        matched_remote_id = next(
+                            (
+                                str(row.get("id"))
+                                for row in existing_remote_configs
+                                if config_identity_tuple(row) == target_tuple
+                                and str(row.get("id") or "") in confirmed_remote_set
+                            ),
+                            None,
+                        )
+                        if matched_remote_id:
+                            req = req.model_copy(
+                                update={
+                                    "remote_id": matched_remote_id,
+                                    "confirmed_update_remote_ids": list(confirmed_remote_ids),
+                                }
+                            )
+                    res = await self._tools_client.save_or_update(
+                        req,
+                        existing_configs=existing_remote_configs,
+                    )
                     remote_id = str(res["remote_config_id"])
                     saved_ids.append(remote_id)
                     with self._db.transaction() as conn:
@@ -712,9 +863,16 @@ class OrchestratorWiring:
             acct = self.resolve_account(profile_slug, plat)
 
             # -------- Branch B1: Ad Network L3 placement creation --------
-            if plat not in AGGREGATOR_PLATFORMS:
+            if plat not in AGGREGATOR_PLATFORMS or plat not in meds:
                 l1_rows = self._assets_for_layer(app_id, plat, "l1_app")
-                ext_app_id = str(l1_rows[0]["external_id"]) if l1_rows else pkg
+                if not l1_rows:
+                    raise ExternalBlockerError(
+                        ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                        f"{plat} L1 app is not created yet; complete L1 and resume the same plan",
+                        platform=plat,
+                        account_id=int(acct["account_id"]),
+                    )
+                ext_app_id = str(l1_rows[0]["external_id"])
                 # Unity placement creation uses app UUID stored in external_secondary_id.
                 if plat == "unity" and l1_rows and l1_rows[0]["external_secondary_id"]:
                     ext_app_id = str(l1_rows[0]["external_secondary_id"])
@@ -724,6 +882,30 @@ class OrchestratorWiring:
                     else []
                 )
                 created_units: list[str] = []
+                existing_l3 = {
+                    str(a["asset_role"]): a
+                    for a in self._assets_for_layer(app_id, plat, "l3_source")
+                }
+                if plat == "admob":
+                    # AdMob Google Bidding units are created manually and imported via `aumo admob import-units`.
+                    missing_roles: list[str] = []
+                    for src in sources:
+                        for i in range(max(1, src.count)):
+                            role_key = f"{src.placement_role}:{i}"
+                            existing_row = existing_l3.get(role_key)
+                            if existing_row is not None and str(existing_row.get("external_id") or "").strip():
+                                created_units.append(str(existing_row["external_id"]))
+                            else:
+                                missing_roles.append(src.placement_role)
+                    if missing_roles:
+                        raise ExternalBlockerError(
+                            ExternalBlockerKind.ADMOB_MANUAL_UNITS,
+                            f"AdMob Google Bidding units missing for roles {missing_roles}; create in AdMob and run `aumo admob import-units`",
+                            platform="admob",
+                            account_id=int(acct["account_id"]),
+                            details={"missing_roles": missing_roles},
+                        )
+                    return {"platform": "admob", "created_units": created_units, "count": len(created_units), "reused": True}
                 # Lookup format from L2 unit templates
                 fmt_by_role: dict[str, AdFormat] = {}
                 for l2_spec in l2_by_agg.values():
@@ -737,9 +919,23 @@ class OrchestratorWiring:
                     if plat == "unity" and ad_fmt == AdFormat.APP_OPEN and src.mix_format == MixFormat.SPLASH_MIX_INTERSTITIAL:
                         ad_fmt = AdFormat.INTERSTITIAL
                     for i in range(max(1, src.count)):
-                        # Per B6: MAX mediation omits product_id from third-party placement names.
-                        prefix = pkg.rsplit(".", 1)[-1] if "max" in meds else code
-                        name = f"{prefix}_{src.placement_role}_{plat}_{i + 1}"
+                        role_key = f"{src.placement_role}:{i}"
+                        existing_row = existing_l3.get(role_key)
+                        if existing_row is not None and str(existing_row.get("external_id") or "").strip():
+                            created_units.append(str(existing_row["external_id"]))
+                            continue
+                        # Per B6: MAX third-party names omit product_id (`GP_applovin_<suffix>_0`).
+                        if "max" in meds:
+                            role_suffix = {"inter_old": "int_old", "inter_new": "int_new"}.get(
+                                src.placement_role, src.placement_role
+                            )
+                            name = (
+                                f"GP_applovin_{role_suffix}_0"
+                                if max(1, src.count) == 1
+                                else f"GP_applovin_{role_suffix}_{i + 1}"
+                            )
+                        else:
+                            name = f"{code}_{src.placement_role}_{plat}_{i + 1}"
                         floor = (
                             src.floors_usd[i]
                             if (not src.bidding and i < len(src.floors_usd))
@@ -914,6 +1110,8 @@ class OrchestratorWiring:
                 bindings: list[MaxNetworkBindingSpec] = []
                 if resolved_bundle is not None:
                     for src in resolved_bundle.sources:
+                        if nets and src.network_platform not in nets:
+                            continue
                         unit_id = l2_by_plat_role.get(("max", src.placement_role))
                         if not unit_id:
                             continue
@@ -923,15 +1121,47 @@ class OrchestratorWiring:
                         net_l1 = l1_by_plat[net_plat]
                         net_acct = self.resolve_account(profile_slug, net_plat)
                         net_key = _FORMAT_TO_MAX_KEY_SUFFIX.get(net_plat, f"{net_plat.upper()}_BIDDING")
+                        if net_plat == "dt_exchange":
+                            net_key = "FYBER_BIDDING" if src.bidding else "FYBER_NETWORK"
+                        elif net_plat == "mintegral" and src.placement_role == "native" and src.bidding:
+                            net_key = "MINTEGRAL_NATIVE_BIDDING"
+                        elif net_plat == "pangle" and src.placement_role == "native" and src.bidding:
+                            net_key = "TIKTOK_NATIVE_BIDDING"
                         for idx, nu in enumerate(l3_by_plat_role.get((net_plat, src.placement_role)) or []):
                             app_id_val = str(net_l1["external_id"])
                             app_key_val = ""
                             extra_params: dict[str, Any] = {}
-                            if net_plat == "mintegral":
-                                app_key_val = str(net_acct["credentials"].get("skey") or "")
+                            if net_plat == "admob":
+                                if not (app_id_val.startswith("ca-app-pub-") and "~" in app_id_val):
+                                    raise ValidationBlockedError(
+                                        f"MAX AdMob binding requires full ca-app-pub-...~... app_id, got {app_id_val!r}"
+                                    )
+                                net_unit_id_val = str(nu["external_id"]).strip()
+                                if not (net_unit_id_val.startswith("ca-app-pub-") and "/" in net_unit_id_val):
+                                    raise ValidationBlockedError(
+                                        f"MAX AdMob binding requires full ca-app-pub-.../... unit_id, got {net_unit_id_val!r}"
+                                    )
+                            elif net_plat == "mintegral":
+                                app_key_val = str(
+                                    net_acct["credentials"].get("app_key")
+                                    or net_l1.get("external_secondary_id")
+                                    or net_acct["credentials"].get("skey")
+                                    or ""
+                                )
                                 extra_params["ad_network_optional_placement_id"] = str(nu["external_id"])
+                                net_unit_id_val = str(nu["external_secondary_id"] or "").strip()
+                                if not net_unit_id_val:
+                                    raise ValidationBlockedError(
+                                        f"MAX Mintegral binding requires unit_id in external_secondary_id "
+                                        f"(role={src.placement_role!r}, placement_id={nu['external_id']!r})"
+                                    )
                             elif net_plat == "bidmachine":
                                 app_id_val = str(net_acct["metadata"].get("max_source_uuid") or app_id_val)
+                                net_unit_id_val = str(nu["external_id"])
+                            else:
+                                # Unity (placement name), Liftoff (referenceID), DT Exchange (placementId),
+                                # BIGO (slotCode), Pangle (ad_slot_id) all store MAX's ad_network_ad_unit_id in external_id.
+                                net_unit_id_val = str(nu["external_id"])
                             bf_specs: list[MaxBidFloorSpec] = []
                             cpm_val: float | None = None
                             if not src.bidding and idx < len(src.floors_usd) and src.floors_usd[idx] is not None:
@@ -949,7 +1179,7 @@ class OrchestratorWiring:
                                     audience_role=src.placement_role,
                                     network_key=net_key,
                                     ad_network_app_id=app_id_val,
-                                    ad_network_ad_unit_id=str(nu["external_secondary_id"] or nu["external_id"]),
+                                    ad_network_ad_unit_id=net_unit_id_val,
                                     ad_network_app_key=app_key_val,
                                     cpm=cpm_val,
                                     bid_floors=bf_specs,
@@ -978,4 +1208,5 @@ class OrchestratorWiring:
             tools_handler=tools_handler,
             l3_handler=l3_handler,
             reconcile_handler=reconcile_handler,
+            on_step_complete=on_step_complete,
         )

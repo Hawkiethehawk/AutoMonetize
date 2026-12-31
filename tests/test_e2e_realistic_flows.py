@@ -171,10 +171,14 @@ class MockPlatformEcosystem:
         if "admob.googleapis.com" in host:
             if path.endswith("/apps") and method == "POST":
                 return self._ok({"appId": f"ca-app-pub-1234567890123456~{1000000000 + self._seq + 1}"})
-            if "/mediationGroups/" in path and method == "GET":
-                mg_id = path.rsplit("/", 1)[-1]
-                grp = self.admob_groups.setdefault(mg_id, {"mediationGroupId": mg_id, "mediationGroupLines": {}})
-                return self._ok(grp)
+            if path.endswith("/mediationGroups") and method == "GET":
+                flt = request.url.params.get("filter") or ""
+                matched = [
+                    grp
+                    for gid, grp in self.admob_groups.items()
+                    if not flt or gid in flt
+                ]
+                return self._ok({"mediationGroups": matched})
             if "/mediationGroups/" in path and method == "PATCH":
                 mg_id = path.rsplit("/", 1)[-1]
                 self.admob_groups[mg_id] = {
@@ -198,7 +202,7 @@ class MockPlatformEcosystem:
                     "package_name": body["package_name"],
                     "ad_format": body["ad_format"],
                     "disabled": False,
-                    "ad_network_settings": {},
+                    "ad_network_settings": [],
                 }
                 if body.get("template_size"):
                     unit["template_size"] = body["template_size"]
@@ -225,7 +229,7 @@ class MockPlatformEcosystem:
             if path.endswith("/app/open_api_create"):
                 return self._ok({"code": 200, "data": {"app_id": self._nid("mtg-app"), "app_key": "mtg-appkey"}})
             if path.endswith("/v2/placement/open_api_create"):
-                return self._ok({"code": 200, "data": {"placement_id": self._nid("mtg-pl"), "unit_id": self._nid("mtg-u")}})
+                return self._ok({"code": 200, "data": {"placement_id": self._nid("mtg-pl"), "unit_ids": [self._nid("mtg-u")]}})
 
         # ---- Unity ----
         if "unity3d.com" in host or "unity.com" in host:
@@ -468,6 +472,10 @@ async def test_e2e_pdf_dual_mediation_topon_admob_with_manual_resume(tmp_path: P
         r1 = await runner.execute_plan(plan["plan_id"])
         assert r1["status"] == "waiting_human"
         assert eco.tools_save_calls == 0  # D9: Tools HELD waiting for AdMob carrier units
+        # Immediate AdMob App ID copyable output is surfaced as soon as L1 AdMob completes.
+        admob_outputs = [o for o in (r1.get("copyable_outputs") or []) if o["type"] == "admob_app_id"]
+        assert len(admob_outputs) == 1
+        assert admob_outputs[0]["admob_app_id"].startswith("ca-app-pub-1234567890123456~")
         l1_topon_posts = len(eco.calls_matching("/v3/apps", method="POST"))
         l2_topon_posts = len(eco.calls_matching("/v1/deal_placement", method="POST"))
         assert l1_topon_posts == 1 and l2_topon_posts == 2
@@ -495,10 +503,11 @@ async def test_e2e_pdf_dual_mediation_topon_admob_with_manual_resume(tmp_path: P
         # Tools V4 dual-mediation payload checks
         assert eco.tools_save_calls == 1
         te_payload = eco.tools_configs[0]
-        plats = {p["platform_name"] for p in te_payload["param_json"]["platforms"]}
+        te_pj = json.loads(te_payload["param_json"]) if isinstance(te_payload["param_json"], str) else te_payload["param_json"]
+        plats = {p["platform_name"] for p in te_pj["platforms"]}
         assert plats == {"topon", "admob"}
         # Organic splash stripped to pure 31000003
-        spaces = te_payload["param_json"]["spaces"]
+        spaces = te_pj["spaces"]
         assert [s["space_id"] for s in spaces] == ["31000003"]
         # Dual mediation requires rid[].platform on every RID
         for r in spaces[0]["rid"]:
@@ -608,7 +617,9 @@ async def test_e2e_reward_topon_19_groups_mix_format_and_l3_only_incremental_mod
             assert src["body"]["setup_sw"] == 1
 
         # Single-mediation Tools V4 payload has NO rid[].platform
-        te_rids = eco.tools_configs[0]["param_json"]["spaces"][0]["rid"]
+        te_raw_pj = eco.tools_configs[0]["param_json"]
+        te_v4_pj = json.loads(te_raw_pj) if isinstance(te_raw_pj, str) else te_raw_pj
+        te_rids = te_v4_pj["spaces"][0]["rid"]
         assert all("platform" not in r for r in te_rids)
 
         # ---- Incremental L3-only Modify across 3 existing apps (add Unity splash mix) ----
@@ -819,20 +830,30 @@ async def test_e2e_stdgame_max_dual_profile_multi_market_v5_and_api_auto(tmp_pat
         # 1. MAX api_auto toggled conflict waves & restored every unit to enabled
         assert len(eco.max_toggles) > 0
         assert all(not u["disabled"] for u in eco.max_units.values())
+        max_copyable = [o for o in (res.get("copyable_outputs") or []) if o["type"] == "max_units"]
+        assert len(max_copyable) == 1
+        assert "StdGameX_native" in max_copyable[0]["copyable_units_block"]
 
         # 2. 9 Tools V5 configs: 4 paid * (rule_id=68, None) + organic * None (no whitelist!)
         assert eco.tools_save_calls == 9
         for cfg_body in eco.tools_configs:
-            pj = cfg_body["param_json"]
+            raw_pj = cfg_body["param_json"]
+            pj = json.loads(raw_pj) if isinstance(raw_pj, str) else raw_pj
             assert cfg_body["config_version"] == 5
             assert pj["platforms"][0] == {"platform_name": "max", "appid": "com.example.stdgamegame", "ak": "max-sdk-beta"}
-            assert pj["group_by_type"] == 0 and pj["country_codes"] == [] and pj["new_user_type"] == 0
+            assert cfg_body["group_by_type"] == 0 and cfg_body["country_codes"] == [] and cfg_body["new_user_type"] == 0
             spaces = pj["spaces"]
             # Standalone 49000001 sets space_type=' '
             native_rows = [s for s in spaces if s["space_id"] == "49000001"]
             assert native_rows and native_rows[0]["space_type"] == " "
             # Grouped anchors omit space_type & carry 1 RID
-            refs = {r for s in spaces if s.get("space_type") == "ref" for r in s["ref"]}
+            refs = {
+                str(r["rid_id"])
+                for s in spaces
+                if s.get("space_type") == "ref"
+                for r in (s.get("rid") or [])
+                if isinstance(r, dict)
+            }
             for s in spaces:
                 if s["space_id"] in refs:
                     assert "space_type" not in s and len(s["rid"]) == 1
@@ -852,16 +873,61 @@ async def test_e2e_stdgame_max_dual_profile_multi_market_v5_and_api_auto(tmp_pat
             raw_body = json.dumps(c.body)
             assert "99887" not in raw_body
 
-        # 4. MAX network bindings populated Bidding + Waterfall bid_floors
-        bound_keys: set[str] = set()
-        for u in eco.max_units.values():
-            bound_keys.update(u["ad_network_settings"].keys())
-        assert {"MINTEGRAL_BIDDING", "UNITY_BIDDING", "BIDMACHINE_BIDDING", "FYBER_NETWORK"}.issubset(bound_keys)
+        # 4. MAX L2 role <-> name exact alignment despite multi-wave creation order
+        app_row = _app_repo.get_by_package("com.example.stdgamegame")
+        assert app_row is not None
+        l2_rows = [
+            a for a in _asset_repo.list_for_app(int(app_row["id"]), asset_layer="l2_unit") if a["platform"] == "max"
+        ]
+        assert len(l2_rows) == 9
+        role_to_expected_name = {
+            "int_new": "StdGameX_int_new",
+            "int_old": "StdGameX_int_old",
+            "intopen_100_new": "StdGameX_io100_new",
+            "intopen_new": "StdGameX_io_new",
+            "intopen_50_old": "StdGameX_io50_old",
+            "intopen_old": "StdGameX_io_old",
+            "splash_new": "StdGameX_sp_new",
+            "splash_old": "StdGameX_sp_old",
+            "native_shared": "StdGameX_native",
+        }
+        for row in l2_rows:
+            payload = json.loads(str(row["payload_json"]))
+            assert payload["name"] == role_to_expected_name[str(row["asset_role"])]
+            assert eco.max_units[str(row["external_id"])]["name"] == payload["name"]
 
-        # 5. Branch A (Tools V5) and Branch B (L3 MAX) ran concurrently
+        # 5. MAX network bindings populated Bidding + Waterfall bid_floors with exact network-level fields
+        bound_keys: set[str] = set()
+        bound_settings: dict[str, dict[str, Any]] = {}
+        for u in eco.max_units.values():
+            assert isinstance(u["ad_network_settings"], list)
+            for item in u["ad_network_settings"]:
+                for nk, ncfg in item.items():
+                    bound_keys.add(nk)
+                    bound_settings[nk] = ncfg
+        assert {"MINTEGRAL_BIDDING", "UNITY_BIDDING", "BIDMACHINE_BIDDING", "FYBER_NETWORK"}.issubset(bound_keys)
+        # Unity must bind placement name (never placement UUID)
+        assert bound_settings["UNITY_BIDDING"]["ad_network_ad_units"][0]["ad_network_ad_unit_id"] == "GP_applovin_int_new_0"
+        # Mintegral must bind unit_id and pass placement_id via extraParameters.ad_network_optional_placement_id
+        assert bound_settings["MINTEGRAL_BIDDING"]["ad_network_ad_units"][0]["ad_network_ad_unit_id"].startswith("mtg-u-")
+        assert bound_settings["MINTEGRAL_BIDDING"]["extraParameters"]["ad_network_optional_placement_id"].startswith("mtg-pl-")
+        # BidMachine uses fixed source UUID as ad_network_app_id
+        assert bound_settings["BIDMACHINE_BIDDING"]["ad_network_app_id"] == "11111111-2222-3333-4444-555555555555"
+
+        # 6. L3 resume idempotency: re-invoking l3_handler for mintegral/unity skips POST when l3_source exists
+        hooks_resume = wiring.build_hooks(plan["plan_id"])
+        before_mtg = len(eco.calls_matching("/v2/placement/open_api_create"))
+        before_uni = len(eco.calls_matching("/placements"))
+        assert hooks_resume.l3_handler is not None
+        await hooks_resume.l3_handler({"app_package": "com.example.stdgamegame", "platform": "mintegral"}, None)
+        await hooks_resume.l3_handler({"app_package": "com.example.stdgamegame", "platform": "unity"}, None)
+        assert len(eco.calls_matching("/v2/placement/open_api_create")) == before_mtg
+        assert len(eco.calls_matching("/placements")) == before_uni
+
+        # 7. MAX default 6-step pipeline: Tools V5 completes BEFORE L3 MAX binding
         tools_ts = [t for label, t in eco.timeline if label == "tools"]
         l3_ts = [t for label, t in eco.timeline if label == "l3_max"]
-        assert tools_ts and l3_ts and abs(min(tools_ts) - min(l3_ts)) < 1500
+        assert tools_ts and l3_ts and max(tools_ts) <= min(l3_ts)
     finally:
         await client.aclose()
 
@@ -962,5 +1028,140 @@ async def test_e2e_fault_tolerance_pangle_50007_tools_504_zero_replay_and_reconc
         res2 = await runner.execute_plan(plan["plan_id"])
         assert res2["status"] == "completed"
         assert eco.tools_save_calls == 1  # Still never replayed!
+    finally:
+        await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Scenario 5: Organic Template Switch + Explicit --confirm-update-remote-ids
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_e2e_tools_organic_switch_and_confirmed_remote_overwrite(tmp_path: Path) -> None:
+    from aumo.core.errors import ValidationBlockedError
+
+    eco = MockPlatformEcosystem()
+    browser = FakeBrowserDriver()
+    db, cfg, acct_repo, prof_repo, tpl_repo, app_repo, asset_repo, client, tools_client = _build_env(tmp_path, eco)
+    try:
+        ids = _seed_standard_accounts(acct_repo)
+        p = prof_repo.upsert_profile(
+            slug="regular-game-alpha",
+            display_name="Regular Alpha",
+            category="regular_game",
+            default_mediation="max",
+            is_default=True,
+        )
+        prof_repo.bind_platform(int(p["id"]), "max", ids["max-alpha"])
+
+        tpl_repo.save_atom(
+            atom_key="l2-max-org",
+            layer="l2_placement",
+            name="MAX Org Test",
+            platform="max",
+            spec=L2PlacementSpec(
+                aggregator="max",
+                units=[
+                    PlacementUnitTemplate(role="open_old", name_template="{code}_open_old", ad_format=AdFormat.APP_OPEN),
+                    PlacementUnitTemplate(role="native", name_template="{code}_native", ad_format=AdFormat.NATIVE),
+                ],
+            ).model_dump(mode="json"),
+        )
+        cards = [
+            {
+                "primary_space_id": "31000003",
+                "space_ids": ["31000003"],
+                "ad_type": "splash",
+                "rid_roles": [{"role": "open_old", "audience": "old"}],
+            },
+            {
+                "primary_space_id": "49000001",
+                "space_ids": ["49000001"],
+                "ad_type": "msg",
+                "rid_roles": [{"role": "native"}],
+            },
+        ]
+        # Switch OFF (default): organic retains non-splash native card 49000001.
+        tpl_repo.save_atom(
+            atom_key="l5-org-full",
+            layer="l5_tools_space",
+            name="MAX V5 Organic Full",
+            spec=L5ToolsSpaceSpec(config_version=5, cha="google", organic_only_31000003=False, cards=cards).model_dump(mode="json"),
+        )
+        tpl_repo.save_bundle(
+            bundle_key="max-org-full",
+            name="MAX Org Full",
+            category="regular_game",
+            mediation_platforms=["max"],
+            atom_refs={"l2_placement_refs": ["l2-max-org@1"], "l5_tools_space_refs": ["l5-org-full@1"]},
+        )
+        # Switch ON: organic filters to only 31000003.
+        tpl_repo.save_atom(
+            atom_key="l5-org-31000003",
+            layer="l5_tools_space",
+            name="MAX V5 Organic Splash Only",
+            spec=L5ToolsSpaceSpec(config_version=5, cha="google", organic_only_31000003=True, cards=cards).model_dump(mode="json"),
+        )
+        tpl_repo.save_bundle(
+            bundle_key="max-org-31000003",
+            name="MAX Org 31000003",
+            category="regular_game",
+            mediation_platforms=["max"],
+            atom_refs={"l2_placement_refs": ["l2-max-org@1"], "l5_tools_space_refs": ["l5-org-31000003@1"]},
+        )
+
+        # Pre-seed L1/L2 assets so we exercise tools_handler directly via ExecutionRunner.
+        pkg = "com.example.orgswitch"
+        app_row = app_repo.upsert_app(package_name=pkg, product_id="94001", internal_code="ORGSW", category="regular_game")
+        asset_repo.upsert_asset(app_id=int(app_row["id"]), platform="max", asset_layer="l1_app", asset_role="app", external_id=pkg)
+        asset_repo.upsert_asset(app_id=int(app_row["id"]), platform="max", asset_layer="l2_unit", asset_role="open_old", external_id="rid-open-old", ad_format="app_open", payload={"name": "ORGSW_open_old"})
+        asset_repo.upsert_asset(app_id=int(app_row["id"]), platform="max", asset_layer="l2_unit", asset_role="native", external_id="rid-native", ad_format="native", payload={"name": "ORGSW_native"})
+
+        planner = ExecutionPlanner(db, cfg)
+        plan_full = planner.create_plan(
+            mode="create",
+            apps=[{"package_name": pkg, "product_id": "94001", "internal_code": "ORGSW", "category": "regular_game", "market_platforms": [""]}],
+            bundle_key="max-org-full",
+            mediation_platforms=["max"],
+            layers=["tools"],
+        )
+        planner.confirm_plan(plan_full["plan_id"])
+        wiring = OrchestratorWiring(db, cfg, acct_repo, http_client=client, browser_driver=browser, tools_client=tools_client)
+        r_full = await ExecutionRunner(db, hooks=wiring.build_hooks(plan_full["plan_id"])).execute_plan(plan_full["plan_id"])
+        assert r_full["status"] == "completed"
+        first_saved = eco.tools_configs[0]
+        first_id = str(first_saved["id"])
+        first_pj = json.loads(first_saved["param_json"]) if isinstance(first_saved["param_json"], str) else first_saved["param_json"]
+        first_space_ids = [s["space_id"] for s in first_pj["spaces"]]
+        # organic_only_31000003=False preserves 49000001 alongside 31000003!
+        assert "49000001" in first_space_ids and "31000003" in first_space_ids
+
+        # Second plan with organic_only_31000003=True targeting the same identity tuple:
+        # 1) Without confirmed_update_remote_ids -> strictly blocked!
+        plan_only = planner.create_plan(
+            mode="create",
+            apps=[{"package_name": pkg, "product_id": "94001", "internal_code": "ORGSW", "category": "regular_game", "market_platforms": [""]}],
+            bundle_key="max-org-31000003",
+            mediation_platforms=["max"],
+            layers=["tools"],
+        )
+        planner.confirm_plan(plan_only["plan_id"])
+        with pytest.raises(ValidationBlockedError, match="duplicate config"):
+            await ExecutionRunner(db, hooks=wiring.build_hooks(plan_only["plan_id"])).execute_plan(plan_only["plan_id"])
+
+        # 2) With explicit confirmed_update_remote_ids=[first_id] -> overwrites in-place with only 31000003!
+        r_upd = await ExecutionRunner(
+            db,
+            hooks=wiring.build_hooks(plan_only["plan_id"], confirmed_update_remote_ids=[first_id]),
+        ).execute_plan(plan_only["plan_id"])
+        assert r_upd["status"] == "completed"
+        latest_saved = eco.tools_configs[-1]
+        latest_pj = json.loads(latest_saved["param_json"]) if isinstance(latest_saved["param_json"], str) else latest_saved["param_json"]
+        latest_space_ids = [s["space_id"] for s in latest_pj["spaces"]]
+        assert latest_space_ids == ["31000003-1", "31000003"]
+        # Verify wire payload carried explicit remote `id` for in-place update!
+        save_calls = eco.calls_matching("/ad/config/save_or_update", method="POST")
+        assert save_calls[-1].body.get("id") == first_id
     finally:
         await client.aclose()
