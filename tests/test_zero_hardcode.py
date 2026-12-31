@@ -19,6 +19,7 @@ SCAN_DIRS = [
     REPO_ROOT / "webui" / "src",
     REPO_ROOT / "docs",
     REPO_ROOT / "README.md",
+    REPO_ROOT / "AGENTS.md",
 ]
 SCAN_SUFFIXES = {".py", ".yaml", ".yml", ".json", ".toml", ".md", ".txt", ".ts", ".tsx", ".css", ".html"}
 

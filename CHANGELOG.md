@@ -1,5 +1,18 @@
 # 变更记录
 
+## 2026-12-31 维护更新（公开版 `AGENTS.md` 迁移）
+
+- 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-093258`。
+- 本次为非版本对象文档与静态守卫维护推送，不调整任何版本号。
+- **实际变更**：
+  - 新增洁净室公开版 [`AGENTS.md`](AGENTS.md)（71 行），固化 AuMo v2 七层单向架构、运营/开发严格隔离（`worktree: false`）、核心平台防坑守卫、默认只读与 AES-256-GCM 安全边界、任务路由表、CLI 退出码约定（`0/10/12/20/30`）及开发验证/提交流程；不含任何内部公司名、域名、别名、盘符路径或私有链接。
+  - 更新 [`tests/test_zero_hardcode.py`](tests/test_zero_hardcode.py)：将 `REPO_ROOT / "AGENTS.md"` 纳入 `SCAN_DIRS` 静态零硬编码扫描范围。
+- **本次真实验证结果**：
+  - `ruff check src tests`：**All checks passed!**
+  - `mypy src`（`strict = true`）：**Success: no issues found in 74 source files**
+  - 公开安全扫描（覆盖全部 138 份可发布文件，含本地 `config/forbidden_patterns.txt`）：**hits = 0**
+  - `pytest tests/ -q`（首轮全量）：**53 passed, 1 failed, 1 warning**（`test_zero_hardcode.py` 通过；`tests/test_kettu_efficiency.py::test_cross_process_leases_and_rate_limiter_keep_12_tables` 出现 Windows 调度抖动 `0.0315s < 0.06s`）；随后单独复跑 `pytest tests/test_kettu_efficiency.py -v`：**3 passed in 2.04s**。
+
 ## 2026-12-31 初始公开版发布（AuMo v2 洁净架构重构）
 
 - 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC** 公开仓库），维护标签：`patch-20261231-092227`。
