@@ -1,5 +1,23 @@
 # 变更记录
 
+## 2026-12-31 维护更新（WebUI 重构、引擎提速、全链路自动化闭环与后台托管）
+
+- 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-181548`。
+- 本次为非版本对象维护推送，不调整包版本号（`pyproject.toml`、`src/aumo/__init__.py`、`webui/package.json` 保持不变）。
+- **实际变更**：
+  - **WebUI 双栏工作台重构**：统一设计令牌（浅/深双主题、偶数 px 字体且 `>=12px`、移除中英文冗余括号混用）；精简为 4 个视图（账号管理、模板管理中心、应用资产台账、系统与审计日志），移除独立变现监控页面（保留 `aumo monety` 只读 CLI）；账号管理改为「账号标识（Publisher ID 优先、邮箱回退）→ 账号备注」，支持逐行独立解密显隐与复制、多认证方式自动推导及启用/停用按钮；模板中心按工作流重排为 `L1 账号组 -> L2 广告位 -> L3 Tools 场景 -> L4 广告源与 TopOn 流量分组 -> 组合蓝图`，支持原子 key 原地重命名并级联更新组合蓝图；应用资产台账调整列序（内部代号 / 产品 ID / 应用名 / 包名均支持复制），细分品类并新增只读 Google Play 下架巡检接口；审计日志中文化并按系统本地时区展示。
+  - **后台无弹窗服务托管**：新增 `src/aumo/cli/service_ctl.py` 与 `aumo start` / `stop` / `restart` / `status` 命令，Windows 下使用 `pythonw.exe` 无弹窗守护并修复无控制台 stdout/stderr 保护（附 `tests/test_service_ctl.py`）。
+  - **引擎提速与运营快捷命令**：新增共享 HTTP Keep-Alive 连接池、`CrossProcessRateLimiter` 按平台独立限流、`ExecutionRunner` 多包有界并发（`max_parallel_apps=4`）、`MaxAdapter` 单元级有界并发绑定（`max_concurrency=3`）与批量只读 `get_units_details`、`BigoAdapter.list_slots` 只读分页、三方建位成功后自动将 `l1_app` 从 `pending_review` 升级为 `active`；新增 `src/aumo/engine/verify.py` 及 `aumo run verify`（纯只读线上全量回读）、`aumo run apply --yes [--verify]`（一步直达并修正 `--networks` 透传误过滤 `l3_agg` 的问题）。
+  - **全链路自动化闭环与断点续跑**：`aumo run plan/apply` 接入 `GooglePlayFetcher` 自动补全缺失元数据（支持 `--no-gp-fetch`）；`ExecutionPlanner` 支持从 `--bundle` 的 L4 原子自动展开去重网络（含 `admob`）；新增 `--organic-only-31000003 / --no-organic-only-31000003` 单次临时覆盖开关；上游网络未就绪时 `l3_agg` 标为 `partial`，过审/导表后同 `--plan-id` 续跑自动补绑转 `ok`。
+  - **浏览器自动重登、会话回写与批量建位**：注册 12 个原生 Python Playwright 句柄（`bigo` / `pangle` / `topon` / `liftoff`），支持 `login_password` 自动重登（遇 CAPTCHA/2FA/Okta MFA 立即 fail-closed），通过 `AdapterContext.on_session_refreshed` 加密回写 `browser_session`（BIGO 剥离 `ACCOUNT_KEY` cookie）；新增 `PangleAdapter.create_placements_batch` 单上下文复用 `csrf_token` 批量建位，中途失败先落盘已建资产再抛错。
+  - **Tools Engine 可靠性与飞书只读兜底**：`ToolsEngineClient.save_or_update` 补齐全形态 ID 解析并在空响应时执行单次只读 `/page` 反查回填 `remote_config_id` 与 `verify_url`（写路径严禁 `auto_refresh`、超时/5xx 抛 `UncertainStateError` 不重放）；新增 `src/aumo/tools_engine/auth.py` 读路径静默续登辅助；`src/aumo/intake/feishu.py` 新增本地 `lark-cli` 只读兜底通道、真实中文列名映射（含备注提取聚合标识与 `WZB-*` 归类 `reward_game`）。
+  - **文档与忽略规则**：更新 `README.md`、`docs/architecture.md`、`skills/aumo-ops/SKILL.md` 等说明，并在 `.gitignore` 新增 `local-docs/` 隔离本地内部文档与自检清单；补齐 `tests/test_perf_and_fastpath.py`、`tests/test_full_migration_and_resilience.py` 并脱敏公开测试占位词。
+- **本次真实验证结果**：
+  - `ruff check src tests`：**All checks passed!**
+  - `mypy src`（`strict = true`）：**Success: no issues found in 84 source files**
+  - `pytest`（全量分批）：**107 passed, 1 warning, 0 failed**（批次 1 `72 passed, 1 warning` + 批次 2 `35 passed`；脱敏后复跑 `test_full_migration_and_resilience.py` + `test_zero_hardcode.py` 通过）
+  - 公开安全扫描（覆盖全部 74 份待提交文本文件，含本地 `config/forbidden_patterns.txt`）：**0 命中**（脱敏前拦截 1 处测试别名词并已替换）。
+
 ## 2026-12-31 维护更新（MAX 6 步流程固化、原生浏览器 Handler 与 AdMob 能力对齐）
 
 - 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-122059`。

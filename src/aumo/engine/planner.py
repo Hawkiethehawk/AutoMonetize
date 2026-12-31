@@ -9,7 +9,7 @@ from typing import Any
 from aumo.core.config import ExternalYamlConfig
 from aumo.core.errors import ValidationBlockedError
 from aumo.storage.db import Database, utc_now_iso
-from aumo.storage.repositories import ProfileRepo, RunRepo
+from aumo.storage.repositories import ProfileRepo, RunRepo, TemplateRepo
 from aumo.templates.composer import diff_specs
 
 
@@ -21,6 +21,40 @@ class ExecutionPlanner:
         self._config = config
         self._run_repo = RunRepo(db)
         self._profile_repo = ProfileRepo(db)
+        self._template_repo = TemplateRepo(db)
+
+    def _expand_networks_from_bundle(self, bundle_key: str) -> list[str]:
+        """Extract ordered, deduplicated `network_platform` names (including `admob`) from bundle L4 atoms."""
+        bundle_row = self._template_repo.get_bundle(bundle_key)
+        if bundle_row is None:
+            return []
+        refs = dict(bundle_row.get("atom_refs") or {})
+        l4_refs = list(refs.get("l4_source_floor_refs") or [])
+        expanded: list[str] = []
+        seen: set[str] = set()
+        for ref in l4_refs:
+            ref_str = str(ref).strip()
+            if not ref_str:
+                continue
+            atom: dict[str, Any] | None = None
+            if "@" in ref_str:
+                key, ver_str = ref_str.split("@", 1)
+                if ver_str.isdigit():
+                    atom = self._template_repo.get_atom(key, version=int(ver_str))
+                if atom is None:
+                    atom = self._template_repo.get_atom(key)
+            else:
+                atom = self._template_repo.get_atom(ref_str)
+            if atom is None or atom.get("layer") != "l4_source_floor":
+                continue
+            for src in list((atom.get("spec") or {}).get("sources") or []):
+                if not isinstance(src, dict):
+                    continue
+                net = str(src.get("network_platform") or "").strip().lower()
+                if net and net not in seen:
+                    seen.add(net)
+                    expanded.append(net)
+        return expanded
 
     def resolve_profile_slug(
         self,
@@ -59,6 +93,7 @@ class ExecutionPlanner:
         before_spec: dict[str, Any] | None = None,
         after_spec: dict[str, Any] | None = None,
         explicit_profile: str = "",
+        organic_only_31000003: bool | None = None,
     ) -> dict[str, Any]:
         if mode not in ("create", "modify", "delete", "migrate"):
             raise ValidationBlockedError(f"Unsupported plan mode: {mode!r}")
@@ -68,7 +103,9 @@ class ExecutionPlanner:
         plan_id = f"plan-{uuid.uuid4().hex[:12]}"
         selected_layers = layers or ["l1", "l2", "tools", "l3"]
         meds = mediation_platforms or []
-        nets = networks or []
+        nets = list(networks) if networks else []
+        if not nets and bundle_key.strip():
+            nets = self._expand_networks_from_bundle(bundle_key.strip())
 
         resolved_apps: list[dict[str, Any]] = []
         for a in apps:
@@ -84,7 +121,7 @@ class ExecutionPlanner:
         if mode in ("modify", "delete"):
             diff_entries = diff_specs(before_spec or {}, after_spec or {})
 
-        request = {
+        request: dict[str, Any] = {
             "mode": mode,
             "bundle_key": bundle_key,
             "apps": resolved_apps,
@@ -94,6 +131,8 @@ class ExecutionPlanner:
             "requires_diff_confirmation": mode in ("modify", "delete"),
             "diff": diff_entries,
         }
+        if organic_only_31000003 is not None:
+            request["organic_only_31000003"] = organic_only_31000003
         self._run_repo.create_run(plan_id=plan_id, mode=mode, request=request, status="planned")
 
         for a in resolved_apps:
@@ -112,7 +151,7 @@ class ExecutionPlanner:
                 for p in nets + meds:
                     self._run_repo.upsert_step(plan_id=plan_id, app_package=pkg, layer="l3", platform=p)
 
-        return {
+        result_card: dict[str, Any] = {
             "plan_id": plan_id,
             "mode": mode,
             "gate": "diff_confirmation" if mode in ("modify", "delete") else "gate_0_single_confirm",
@@ -122,6 +161,9 @@ class ExecutionPlanner:
             "networks": nets,
             "diff": diff_entries,
         }
+        if organic_only_31000003 is not None:
+            result_card["organic_only_31000003"] = organic_only_31000003
+        return result_card
 
     def confirm_plan(self, plan_id: str) -> dict[str, Any]:
         """Single Gate 0 (or Diff) confirmation unlocking full autonomous execution."""

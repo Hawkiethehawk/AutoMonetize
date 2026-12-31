@@ -1,6 +1,6 @@
-# AuMo v2 仓库协作与运行规范
+# AuMo 仓库协作与运行规范
 
-本文件定义 AuMo v2 公开仓库的架构边界、运营/开发隔离红线、平台防坑守卫与提交流程。项目配置与私密凭据均外置管理，严禁在本文件或任何受控文件中写入内部公司名、域名、别名、真实账号、盘符路径或私有链接。
+本文件定义 AuMo 公开仓库的架构边界、运营/开发隔离红线、平台防坑守卫与提交流程。项目配置与私密凭据均外置管理，严禁在本文件或任何受控文件中写入内部公司名、域名、别名、真实账号、盘符路径或私有链接。
 
 ## 1. 架构概览
 
@@ -44,7 +44,7 @@
 | :--- | :--- |
 | 运营新建/变更聚合、广告位与 Tools 参数 | [skills/aumo-ops/SKILL.md](skills/aumo-ops/SKILL.md) |
 | 只读变现监控、ADX `66` 口径与变更归因 | [skills/aumo-monitor/SKILL.md](skills/aumo-monitor/SKILL.md) |
-| 架构分层、5 层原子模板与并行编排设计 | [docs/architecture-v2.md](docs/architecture-v2.md) |
+| 架构分层、5 层原子模板与并行编排设计 | [docs/architecture.md](docs/architecture.md) |
 | Kettu 运营角色与多 Agent 隔离配置 | [docs/kettu-ops-role.example.md](docs/kettu-ops-role.example.md) |
 | 聚合平台与广告网络 API 协议参考 | [references/platforms/README.md](references/platforms/README.md) |
 | 快速部署、初始化、迁移与本地启动 | [README.md](README.md) |

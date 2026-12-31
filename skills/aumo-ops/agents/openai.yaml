@@ -1,4 +1,4 @@
 interface:
   display_name: "AuMo Ops"
-  short_description: "Deterministic AuMo v2 monetization creation & update routing"
-  default_prompt: "Use $aumo-ops to plan, confirm Gate 0, and execute AuMo v2 monetization setup via the aumo CLI."
+  short_description: "Deterministic AuMo monetization creation & update routing"
+  default_prompt: "Use $aumo-ops to plan, confirm Gate 0, and execute AuMo monetization setup via the aumo CLI."

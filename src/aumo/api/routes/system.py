@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import time
+import urllib.error
+import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +22,57 @@ router = APIRouter(tags=["system"])
 health_router = APIRouter(tags=["health"])
 
 
+VALID_CATEGORIES = frozenset(
+    {"", "regular_game", "reward_game", "pdf", "qr", "wallpaper", "download", "utility"}
+)
+
+
 class DelistedPatchBody(BaseModel):
     is_delisted: bool
+
+
+class CategoryPatchBody(BaseModel):
+    category: str
+
+
+def _infer_category(internal_code: str) -> str:
+    low = (internal_code or "").lower()
+    if low.startswith("wzb-"):
+        return "reward_game"
+    if low.startswith("ngb-h5") or "-game-" in low:
+        return "regular_game"
+    if "pdf" in low:
+        return "pdf"
+    if "-qr-" in low or low.startswith("ngb-qr"):
+        return "qr"
+    if "wallpaper" in low:
+        return "wallpaper"
+    if "download" in low:
+        return "download"
+    return ""
+
+
+def _probe_gp_status(package_name: str, *, timeout: float = 10.0) -> int | str:
+    """Read-only probe of public Google Play details page (auto proxy / direct fallback)."""
+    url = f"https://play.google.com/store/apps/details?id={package_name}&hl=en&gl=US"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+    )
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(getattr(resp, "status", 200))
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            return f"error:{type(exc).__name__}"
+    return "error:unknown"
 
 
 @health_router.get("/api/system/health")
@@ -93,6 +147,8 @@ def list_apps(
     asset_counts = {int(r["app_id"]): int(r["cnt"]) for r in counts}
     for app in apps:
         app["asset_count"] = asset_counts.get(int(app["id"]), 0)
+        if not str(app.get("category") or "").strip():
+            app["category"] = _infer_category(str(app.get("internal_code") or ""))
     return {"count": len(apps), "apps": apps}
 
 
@@ -140,3 +196,117 @@ def toggle_app_delisted(
         detail={"is_delisted": body.is_delisted},
     )
     return {"app": updated}
+
+
+@router.patch("/api/apps/{package_name}/category")
+def update_app_category(
+    package_name: str,
+    body: CategoryPatchBody,
+    ctx: ApiContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    category = body.category.strip()
+    if category not in VALID_CATEGORIES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid category {category!r}; expected one of {sorted(VALID_CATEGORIES)}",
+        )
+    now = datetime.now(UTC).isoformat()
+    with ctx.db.transaction() as conn:
+        cur = conn.execute(
+            "UPDATE apps SET category = ?, updated_at = ? WHERE package_name = ?;",
+            (category, now, package_name),
+        )
+    if cur.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"App {package_name!r} not found",
+        )
+    updated = AppRepo(ctx.db).get_by_package(package_name) or {}
+    if updated:
+        updated["is_delisted"] = bool(updated.get("is_delisted"))
+        updated["metadata"] = json.loads(updated.pop("metadata_json", "{}") or "{}")
+    AuditRepo(ctx.db).record(
+        action="app.category.update",
+        target_type="app",
+        target_id=package_name,
+        status="ok",
+        actor="webui",
+        detail={"category": category},
+    )
+    return {"app": updated}
+
+
+@router.post("/api/apps/check-gp-status")
+def check_gp_status(
+    ctx: ApiContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """Read-only Google Play availability check with 2x HTTP 404 confirmation."""
+    repo = AppRepo(ctx.db)
+    apps = repo.list_apps()
+    pkgs = [str(a["package_name"]) for a in apps]
+    if not pkgs:
+        return {
+            "checked": 0,
+            "live": 0,
+            "delisted": 0,
+            "needs_review": [],
+            "updated_delisted": [],
+            "updated_relisted": [],
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(pkgs))) as ex:
+        first_results = dict(zip(pkgs, ex.map(_probe_gp_status, pkgs), strict=True))
+
+    recheck_pkgs = [pkg for pkg, code in first_results.items() if code == 404]
+    second_results: dict[str, int | str] = {}
+    if recheck_pkgs:
+        time.sleep(1.5)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(recheck_pkgs))) as ex:
+            second_results = dict(zip(recheck_pkgs, ex.map(_probe_gp_status, recheck_pkgs), strict=True))
+
+    live = 0
+    delisted = 0
+    needs_review: list[str] = []
+    updated_delisted: list[str] = []
+    updated_relisted: list[str] = []
+
+    for app in apps:
+        pkg = str(app["package_name"])
+        was_delisted = bool(app["is_delisted"])
+        first_code = first_results[pkg]
+        if first_code == 200:
+            live += 1
+            if was_delisted:
+                repo.set_delisted(pkg, False)
+                updated_relisted.append(pkg)
+        elif first_code == 404 and second_results.get(pkg) == 404:
+            delisted += 1
+            if not was_delisted:
+                repo.set_delisted(pkg, True)
+                updated_delisted.append(pkg)
+        else:
+            needs_review.append(pkg)
+
+    AuditRepo(ctx.db).record(
+        action="app.gp_status.sync",
+        target_type="apps",
+        target_id="all",
+        status="ok",
+        actor="webui",
+        detail={
+            "checked": len(pkgs),
+            "live": live,
+            "delisted": delisted,
+            "needs_review_count": len(needs_review),
+            "updated_delisted": updated_delisted,
+            "updated_relisted": updated_relisted,
+        },
+    )
+    return {
+        "checked": len(pkgs),
+        "live": live,
+        "delisted": delisted,
+        "needs_review": needs_review,
+        "updated_delisted": updated_delisted,
+        "updated_relisted": updated_relisted,
+    }

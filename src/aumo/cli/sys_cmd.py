@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform as py_platform
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import typer
 
 from aumo import __version__
+from aumo.cli.service_ctl import restart_service, service_status, start_service, stop_service
 from aumo.cli.skill_installer import SkillInstaller
 from aumo.core.config import AumoSettings
 from aumo.core.crypto import build_secrets_provider
@@ -145,13 +147,101 @@ def start_server(
     effective_port = port if port is not None else settings.port
     if not no_browser:
         webbrowser.open(f"http://{effective_host}:{effective_port}")
+    # Ensure pythonw.exe (windowless GUI subsystem) has valid stdout/stderr streams for uvicorn.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    use_colors = bool(getattr(sys.stdout, "isatty", lambda: False)())
     # Reference factory via import string to preserve unidirectional cli -> api layer boundary.
     uvicorn.run(
         "aumo.api.app:create_app",
         factory=True,
         host=effective_host,
         port=effective_port,
+        use_colors=use_colors,
     )
+
+
+@sys_app.command("start")
+def cmd_start(
+    host: str | None = typer.Option(None, "--host", help="Bind host (defaults to AUMO_HOST / 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="Bind port (defaults to AUMO_PORT / 8000)."),
+    timeout: float = typer.Option(15.0, "--timeout", help="Seconds to wait for health check."),
+    open_browser: bool = typer.Option(False, "--open-browser/--no-browser", help="Open WebUI in browser."),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Start the AuMo WebUI server in the background."""
+    settings = AumoSettings()
+    try:
+        summary = start_service(
+            settings,
+            host=host,
+            port=port,
+            timeout=timeout,
+            open_browser=open_browser,
+        )
+    except AumoError as exc:
+        _emit(CliResult(status="error", summary=exc.to_dict()), as_json=as_json)
+        raise typer.Exit(exc.exit_code) from exc
+    _emit(CliResult(status="ok", summary=summary), as_json=as_json)
+    raise typer.Exit(EXIT_OK)
+
+
+@sys_app.command("stop")
+def cmd_stop(
+    host: str | None = typer.Option(None, "--host", help="Bind host (defaults to AUMO_HOST / 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="Bind port (defaults to AUMO_PORT / 8000)."),
+    timeout: float = typer.Option(10.0, "--timeout", help="Seconds to wait for port release."),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Stop the background AuMo WebUI server."""
+    settings = AumoSettings()
+    try:
+        summary = stop_service(settings, host=host, port=port, timeout=timeout)
+    except AumoError as exc:
+        _emit(CliResult(status="error", summary=exc.to_dict()), as_json=as_json)
+        raise typer.Exit(exc.exit_code) from exc
+    _emit(CliResult(status="ok", summary=summary), as_json=as_json)
+    raise typer.Exit(EXIT_OK)
+
+
+@sys_app.command("restart")
+def cmd_restart(
+    host: str | None = typer.Option(None, "--host", help="Bind host (defaults to AUMO_HOST / 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="Bind port (defaults to AUMO_PORT / 8000)."),
+    timeout: float = typer.Option(15.0, "--timeout", help="Seconds to wait for health check."),
+    open_browser: bool = typer.Option(False, "--open-browser/--no-browser", help="Open WebUI in browser."),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Restart the background AuMo WebUI server."""
+    settings = AumoSettings()
+    try:
+        summary = restart_service(
+            settings,
+            host=host,
+            port=port,
+            timeout=timeout,
+            open_browser=open_browser,
+        )
+    except AumoError as exc:
+        _emit(CliResult(status="error", summary=exc.to_dict()), as_json=as_json)
+        raise typer.Exit(exc.exit_code) from exc
+    _emit(CliResult(status="ok", summary=summary), as_json=as_json)
+    raise typer.Exit(EXIT_OK)
+
+
+@sys_app.command("status")
+def cmd_status(
+    host: str | None = typer.Option(None, "--host", help="Bind host (defaults to AUMO_HOST / 127.0.0.1)."),
+    port: int | None = typer.Option(None, "--port", help="Bind port (defaults to AUMO_PORT / 8000)."),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Show AuMo WebUI server health and PID status."""
+    settings = AumoSettings()
+    summary = service_status(settings, host=host, port=port)
+    _emit(CliResult(status="ok", summary=summary), as_json=as_json)
+    raise typer.Exit(EXIT_OK)
 
 
 @sys_app.command("skill-install")

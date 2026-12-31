@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-# Deterministic CLI exit codes (see docs/architecture-v2.md)
+# Deterministic CLI exit codes (see docs/architecture.md)
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_WAITING_HUMAN = 10

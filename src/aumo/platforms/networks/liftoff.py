@@ -29,7 +29,11 @@ from aumo.platforms.base import (
     PlacementReceipt,
     PlatformCapabilities,
 )
-from aumo.platforms.browser_runtime import BrowserDriver, PlaywrightBrowserDriver
+from aumo.platforms.browser_runtime import (
+    BrowserDriver,
+    PlaywrightBrowserDriver,
+    notify_session_refreshed,
+)
 
 LIFTOFF_API_BASE = "https://publisher-api.vungle.com"
 LIFTOFF_AUTH_BASE = "https://auth-api.vungle.com"
@@ -194,6 +198,10 @@ class LiftoffAdapter(BaseNetworkAdapter):
         raw = self.ctx.credentials.get("browser_session")
         return raw if isinstance(raw, dict) else None
 
+    def _browser_credentials(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("login_password") or self.ctx.credentials.get("browser")
+        return raw if isinstance(raw, dict) else None
+
     async def create_placement(
         self,
         req: PlacementCreateRequest,
@@ -224,8 +232,9 @@ class LiftoffAdapter(BaseNetworkAdapter):
                     "okta_auto_send_otp": True,
                 },
                 storage_state=self._browser_storage_state(),
-                credentials=self.ctx.credentials.get("browser"),
+                credentials=self._browser_credentials(),
             )
+            notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
             if res.error_code == "MFA_REQUIRED":
                 raise ExternalBlockerError(
                     ExternalBlockerKind.LIFTOFF_OKTA_OTP,
@@ -303,8 +312,9 @@ class LiftoffAdapter(BaseNetworkAdapter):
             action="graphql_update_placement",
             params={"referenceID": reference_id, "status": "Active", "isHBParticipation": True},
             storage_state=self._browser_storage_state(),
-            credentials=self.ctx.credentials.get("browser"),
+            credentials=self._browser_credentials(),
         )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
         if not res.ok:
             raise ValidationBlockedError(res.error_message or "Liftoff reactivation failed")
         return {"referenceID": reference_id, "status": "Active", "isHBParticipation": True}

@@ -41,7 +41,11 @@ from aumo.platforms.base import (
     enforce_no_cross_placement_reuse,
     enforce_no_sub_dime_waterfall_floor,
 )
-from aumo.platforms.browser_runtime import BrowserDriver, PlaywrightBrowserDriver
+from aumo.platforms.browser_runtime import (
+    BrowserDriver,
+    PlaywrightBrowserDriver,
+    notify_session_refreshed,
+)
 
 TOPON_OPEN_API_BASE = "https://api.toponad.net"
 TOPON_THIRD_UNIT_URL = "https://api.toponad.com/v3/third_unit"
@@ -153,13 +157,22 @@ class TopOnAdapter(BaseAggregatorAdapter):
             )
         return data
 
+    def _browser_credentials(self) -> dict[str, Any] | None:
+        raw = (
+            self.ctx.credentials.get("login_password")
+            or self.ctx.credentials.get("portal")
+            or self.ctx.credentials.get("browser")
+        )
+        return raw if isinstance(raw, dict) else None
+
     async def _portal_relogin(self) -> CachedSession:
         res = await self._browser.run_action(
             platform="topon",
             action="login",
             params={"probe_endpoint": "/v3/account/me"},
-            credentials=self.ctx.credentials.get("portal"),
+            credentials=self._browser_credentials(),
         )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
         if not res.ok:
             raise SessionExpiredError(res.error_message or "TopOn portal login failed")
         return CachedSession(
@@ -350,8 +363,10 @@ class TopOnAdapter(BaseAggregatorAdapter):
                         "placement_ids": req.shared_placement_ids,
                     },
                     storage_state=(sess.metadata.get("storage_state") if sess else None),
+                    credentials=self._browser_credentials(),
                 ),
             )
+            notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
             if not res.ok:
                 raise ValidationBlockedError(res.error_message or "TopOn shared placement portal failed")
             return PlacementReceipt(
@@ -410,8 +425,10 @@ class TopOnAdapter(BaseAggregatorAdapter):
                     "force_sync": 1 if req.force_sync else 0,
                 },
                 storage_state=(sess.metadata.get("storage_state") if sess else None),
+                credentials=self._browser_credentials(),
             ),
         )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
         if not res.ok:
             raise ValidationBlockedError(res.error_message or "TopOn network binding failed")
         return BindingReceipt(

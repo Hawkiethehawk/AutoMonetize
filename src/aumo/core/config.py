@@ -1,4 +1,4 @@
-"""Externalized configuration loading for AuMo v2 (zero hardcoded business data)."""
+"""Externalized configuration loading for AuMo (zero hardcoded business data)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class FeishuDemandTableConfig(BaseModel):
 
 
 class FeishuConfig(BaseModel):
-    """Read-only Feishu integration config (no write operations exist in AuMo v2)."""
+    """Read-only Feishu integration config (no write operations exist in AuMo)."""
 
     base_url: str = ""
     app_id_env: str = "FEISHU_APP_ID"

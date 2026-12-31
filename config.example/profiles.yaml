@@ -1,4 +1,4 @@
-# AuMo v2 Category -> Multi-Entity Account Profile Example (Sanitized)
+# AuMo Category -> Multi-Entity Account Profile Example (Sanitized)
 # Maps each business category to concrete account labels defined in the `accounts` table.
 
 profiles:

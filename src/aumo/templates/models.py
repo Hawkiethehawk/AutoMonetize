@@ -59,6 +59,7 @@ class SourceFloorEntry(BaseModel):
 
     placement_role: str
     network_platform: str
+    traffic_group: str = ""
     nw_firm_id: int | None = None
     bidding: bool = True
     mix_format: MixFormat = MixFormat.NONE

@@ -119,6 +119,89 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
     assert listed.status_code == 200
     assert secret_val not in listed.text
     assert listed.json()["accounts"][0]["secrets"][0]["secret_kind"] == "api_credentials"
+    assert listed.json()["accounts"][0]["account_identifier"] == ""
+
+    # 2b. account_identifier extraction (login email for non-AdMob, external_account_id for AdMob)
+    #     plus in-place rename via account_id without creating duplicate rows.
+    client.put(
+        f"/api/accounts/{acc_id}/secret",
+        json={
+            "secret_kind": "login_password",
+            "payload": {"username": "ops@example.com", "password": "pw-never-exposed-123"},
+        },
+    )
+    listed_with_email = client.get("/api/accounts")
+    assert "pw-never-exposed-123" not in listed_with_email.text
+    assert listed_with_email.json()["accounts"][0]["account_identifier"] == "ops@example.com"
+    assert listed_with_email.json()["accounts"][0]["account_identifier_kind"] == "email"
+
+    dt_resp = client.post(
+        "/api/accounts",
+        json={"platform": "dt_exchange", "label": "dt_note", "auth_mode": "api"},
+    )
+    assert dt_resp.status_code == 201
+    dt_id = dt_resp.json()["account"]["id"]
+    client.put(
+        f"/api/accounts/{dt_id}/secret",
+        json={
+            "secret_kind": "api_key",
+            "payload": {"publisher_id": "998877", "client_secret": "dt-secret-never-exposed"},
+        },
+    )
+    client.put(
+        f"/api/accounts/{dt_id}/secret",
+        json={
+            "secret_kind": "login_password",
+            "payload": {"username": "dt@example.com", "password": "dt-pw-never-exposed"},
+        },
+    )
+    dt_listed = client.get("/api/accounts")
+    assert "dt-secret-never-exposed" not in dt_listed.text
+    assert "dt-pw-never-exposed" not in dt_listed.text
+    dt_item = next(a for a in dt_listed.json()["accounts"] if a["id"] == dt_id)
+    assert dt_item["account_identifier"] == "998877"
+    assert dt_item["account_identifier_kind"] == "publisher_id"
+    client.delete(f"/api/accounts/{dt_id}")
+
+    admob_resp = client.post(
+        "/api/accounts",
+        json={
+            "platform": "admob",
+            "label": "admob_note",
+            "external_account_id": "pub-1234567890123456",
+            "auth_mode": "oauth",
+        },
+    )
+    assert admob_resp.status_code == 201
+    admob_id = admob_resp.json()["account"]["id"]
+    assert admob_resp.json()["account"]["account_identifier"] == "pub-1234567890123456"
+    assert admob_resp.json()["account"]["account_identifier_kind"] == "publisher_id"
+
+    rename_resp = client.post(
+        "/api/accounts",
+        json={
+            "account_id": admob_id,
+            "platform": "admob",
+            "label": "admob_renamed",
+            "external_account_id": "pub-1234567890123456",
+            "auth_mode": "oauth",
+            "metadata": {"note": "in-place"},
+        },
+    )
+    assert rename_resp.status_code == 201
+    assert rename_resp.json()["account"]["id"] == admob_id
+    assert rename_resp.json()["account"]["label"] == "admob_renamed"
+    assert client.get("/api/accounts").json()["count"] == 2
+    client.delete(f"/api/accounts/{admob_id}")
+
+    revealed = client.post(
+        f"/api/accounts/{acc_id}/secret/reveal",
+        json={"secret_kind": "api_credentials"},
+    )
+    assert revealed.status_code == 200
+    assert revealed.headers.get("cache-control") == "no-store"
+    assert revealed.json()["exists"] is True
+    assert revealed.json()["payload"] == {"api_key": secret_val}
 
     sess = client.get("/api/accounts/tools-session")
     assert sess.status_code == 200
@@ -137,6 +220,21 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
     )
     assert prof_resp.status_code == 201
     assert prof_resp.json()["profile"]["bindings"]["topon"]["account_label"] == "primary"
+
+    prof_replace_resp = client.post(
+        "/api/profiles",
+        json={
+            "slug": "cat-default",
+            "display_name": "Default Profile",
+            "category": "regular_game",
+            "default_mediation": "max",
+            "bindings": {"max": acc_id},
+        },
+    )
+    assert prof_replace_resp.status_code == 201
+    replaced_bindings = prof_replace_resp.json()["profile"]["bindings"]
+    assert "topon" not in replaced_bindings
+    assert replaced_bindings["max"]["account_label"] == "primary"
 
     # 4. 5-layer Templates + validation + compose + diff
     bad_atom = client.post(
@@ -198,6 +296,7 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
                         {
                             "placement_role": "rv_main",
                             "network_platform": "mintegral",
+                            "traffic_group": "US_新用户",
                             "bidding": True,
                             "mix_format": "splash_mix_interstitial",
                             "count": 1,
@@ -230,10 +329,55 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
     resolved = composed.json()["resolved"]
     assert [g["name"] for g in resolved["traffic_groups"]] == ["us-vip", "base-all"]
     assert resolved["sources"][0]["mix_format"] == "splash_mix_interstitial"
+    assert resolved["sources"][0]["traffic_group"] == "US_新用户"
 
     diff = client.post("/api/templates/diff", json={"before": {"floor": 1.0}, "after": {"floor": 1.5}})
     assert diff.status_code == 200
     assert diff.json()["diff_count"] == 1
+
+    # 4b. Rename atom key cascades into bundle atom_refs and rejects key collision with 409
+    conflict_resp = client.post(
+        "/api/templates/atoms",
+        json={
+            "original_atom_key": "l2-max-basic",
+            "original_version": 1,
+            "atom_key": "l3-base",
+            "version": 1,
+            "layer": "l2_placement",
+            "name": "Collision",
+            "platform": "max",
+            "spec": {
+                "aggregator": "max",
+                "units": [{"role": "rv_main", "name_template": "{code}_rv", "ad_format": "rewarded"}],
+            },
+        },
+    )
+    assert conflict_resp.status_code == 409
+
+    rename_atom_resp = client.post(
+        "/api/templates/atoms",
+        json={
+            "original_atom_key": "l2-max-basic",
+            "original_version": 1,
+            "atom_key": "l2-max-renamed",
+            "version": 1,
+            "layer": "l2_placement",
+            "name": "MAX Basic Renamed",
+            "platform": "max",
+            "spec": {
+                "aggregator": "max",
+                "units": [{"role": "rv_main", "name_template": "{code}_rv", "ad_format": "rewarded"}],
+            },
+        },
+    )
+    assert rename_atom_resp.status_code == 201
+    atom_keys = [a["atom_key"] for a in client.get("/api/templates/atoms").json()["atoms"]]
+    assert "l2-max-basic" not in atom_keys
+    assert "l2-max-renamed" in atom_keys
+    bundle_after = next(
+        b for b in client.get("/api/templates/bundles").json()["bundles"] if b["bundle_key"] == "demo-bundle"
+    )
+    assert bundle_after["atom_refs"]["l2_placement_refs"] == ["l2-max-renamed@1"]
 
     # 5. Monety endpoints
     ov = client.get("/api/monety/overview?output_mode=public_redacted")
@@ -251,10 +395,47 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
 
     AppRepo(app.state.ctx.db).upsert_app(package_name="com.example.demo", app_name="Demo")
     assert client.get("/api/apps").json()["count"] == 1
+    bad_cat = client.patch("/api/apps/com.example.demo/category", json={"category": "bad_cat"})
+    assert bad_cat.status_code == 422
+    ok_cat = client.patch("/api/apps/com.example.demo/category", json={"category": "utility"})
+    assert ok_cat.status_code == 200
+    assert ok_cat.json()["app"]["category"] == "utility"
+    ok_pdf = client.patch("/api/apps/com.example.demo/category", json={"category": "pdf"})
+    assert ok_pdf.status_code == 200
+    assert ok_pdf.json()["app"]["category"] == "pdf"
+
     toggled = client.patch("/api/apps/com.example.demo/delisted", json={"is_delisted": True})
     assert toggled.status_code == 200
     assert toggled.json()["app"]["is_delisted"] is True
     assert client.get("/api/apps?include_delisted=false").json()["count"] == 0
+
+    # GP status sync: 2x404 marks delisted, 200 relists, 429 stays unchanged under needs_review
+    AppRepo(app.state.ctx.db).upsert_app(package_name="com.example.gone", app_name="Gone")
+    AppRepo(app.state.ctx.db).upsert_app(package_name="com.example.rate", app_name="Rate")
+    from aumo.api.routes import system as system_route
+
+    orig_probe = system_route._probe_gp_status
+    status_map: dict[str, int | str] = {
+        "com.example.demo": 200,
+        "com.example.gone": 404,
+        "com.example.rate": 429,
+    }
+    system_route._probe_gp_status = lambda pkg, timeout=10.0: status_map[pkg]
+    try:
+        gp_res = client.post("/api/apps/check-gp-status")
+    finally:
+        system_route._probe_gp_status = orig_probe
+    assert gp_res.status_code == 200
+    gp_body = gp_res.json()
+    assert gp_body["live"] == 1
+    assert gp_body["delisted"] == 1
+    assert gp_body["needs_review"] == ["com.example.rate"]
+    assert gp_body["updated_delisted"] == ["com.example.gone"]
+    assert gp_body["updated_relisted"] == ["com.example.demo"]
+    apps_after = {a["package_name"]: a for a in client.get("/api/apps").json()["apps"]}
+    assert apps_after["com.example.demo"]["is_delisted"] is False
+    assert apps_after["com.example.gone"]["is_delisted"] is True
+    assert apps_after["com.example.rate"]["is_delisted"] is False
 
     logs = client.get("/api/system/audit-logs")
     assert logs.status_code == 200
@@ -272,7 +453,7 @@ def test_minimal_3plus2_api_scope_guard_and_crud(tmp_path: Path) -> None:
         home = client.get("/")
         assert home.status_code == 200
         assert "text/html" in home.headers["content-type"]
-        assert "AuMo v2" in home.text
+        assert "AutoMonetize" in home.text
 
 
 def test_optional_bearer_token_protection(tmp_path: Path) -> None:

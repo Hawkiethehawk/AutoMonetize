@@ -148,9 +148,11 @@ class MaxAdapter(BaseAggregatorAdapter):
         ctx: AdapterContext,
         *,
         backoff_seconds: tuple[float, ...] = _RATE_LIMIT_BACKOFF_SECONDS,
+        max_concurrency: int = 3,
     ) -> None:
         super().__init__(ctx)
         self._backoff = backoff_seconds
+        self._max_concurrency = max(1, max_concurrency)
         self._unit_list_cache: list[dict[str, Any]] | None = None
         self._unit_locks: dict[str, asyncio.Lock] = {}
 
@@ -234,6 +236,24 @@ class MaxAdapter(BaseAggregatorAdapter):
         params = {"fields": "ad_network_settings"} if include_networks else None
         data = await self._request("GET", f"/mediation/v1/ad_unit/{ad_unit_id}", params=params)
         return dict(data) if isinstance(data, dict) else {}
+
+    async def get_units_details(
+        self,
+        unit_ids: Sequence[str],
+        *,
+        include_networks: bool = True,
+        max_concurrency: int = 4,
+    ) -> dict[str, dict[str, Any]]:
+        """Read-only bounded parallel fetch of multiple MAX ad unit details."""
+        sem = asyncio.Semaphore(max(1, max_concurrency))
+        ordered_ids = [str(uid) for uid in unit_ids]
+
+        async def _fetch(uid: str) -> tuple[str, dict[str, Any]]:
+            async with sem:
+                return uid, await self.get_unit(uid, include_networks=include_networks)
+
+        pairs = await asyncio.gather(*[_fetch(uid) for uid in ordered_ids])
+        return dict(pairs)
 
     async def create_unit(self, req: PlacementCreateRequest) -> PlacementReceipt:
         self._require_write("create_unit")
@@ -517,8 +537,9 @@ class MaxAdapter(BaseAggregatorAdapter):
         bindings: list[MaxNetworkBindingSpec],
         *,
         networks: list[str] | None = None,
+        max_concurrency: int | None = None,
     ) -> dict[str, Any]:
-        """Single-writer per-unit merged network update with per-network fallback."""
+        """Single-writer per-unit merged network update with bounded unit parallelism and fallback."""
         self._require_write("bind_network_sources")
         selected = bindings
         if networks:
@@ -533,9 +554,13 @@ class MaxAdapter(BaseAggregatorAdapter):
         for b in selected:
             by_unit[b.ad_unit_id].append(b)
 
-        results: dict[str, Any] = {"updated_units": [], "fallback_errors": []}
-        for unit_id, unit_bindings in by_unit.items():
-            async with self._unit_lock(unit_id):
+        sem = asyncio.Semaphore(max(1, max_concurrency or self._max_concurrency))
+
+        async def _bind_one_unit(
+            unit_id: str,
+            unit_bindings: list[MaxNetworkBindingSpec],
+        ) -> tuple[str | None, list[dict[str, Any]]]:
+            async with sem, self._unit_lock(unit_id):
                 current = await self.get_unit(unit_id, include_networks=True)
                 settings = self._normalize_network_settings(current.get("ad_network_settings"))
                 merged = {k: dict(v) for k, v in settings.items()}
@@ -565,9 +590,10 @@ class MaxAdapter(BaseAggregatorAdapter):
                         json_body=body,
                         mutating=True,
                     )
-                    results["updated_units"].append(unit_id)
+                    return unit_id, []
                 except ValidationBlockedError:
                     # Fallback to per-network writes to isolate the failing network.
+                    errors: list[dict[str, Any]] = []
                     for b in unit_bindings:
                         single_settings = {k: dict(v) for k, v in settings.items()}
                         self._apply_binding(single_settings, b)
@@ -584,7 +610,18 @@ class MaxAdapter(BaseAggregatorAdapter):
                             )
                             settings = single_settings
                         except ValidationBlockedError as single_exc:
-                            results["fallback_errors"].append(
+                            errors.append(
                                 {"unit_id": unit_id, "network_key": b.network_key, "error": str(single_exc)}
                             )
+                    return None, errors
+
+        outcomes = await asyncio.gather(
+            *[_bind_one_unit(uid, ub) for uid, ub in by_unit.items()]
+        )
+        results: dict[str, Any] = {"updated_units": [], "fallback_errors": []}
+        for updated_uid, errs in outcomes:
+            if updated_uid is not None:
+                results["updated_units"].append(updated_uid)
+            if errs:
+                results["fallback_errors"].extend(errs)
         return results

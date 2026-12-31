@@ -272,3 +272,349 @@ def test_tools_session_aes_gcm_roundtrip_and_wrong_aad(tmp_path: Any) -> None:
     assert load_tools_session(session_path, secrets)["version"] == 2
     with pytest.raises(CryptoError):
         load_tools_session_token(session_path, secrets, aad="wrong-aad")
+
+
+def test_extract_remote_config_id_variants() -> None:
+    from aumo.tools_engine.client import extract_remote_config_id
+
+    assert extract_remote_config_id({"id": 4260}) == "4260"
+    assert extract_remote_config_id({"id": "4261"}) == "4261"
+    assert extract_remote_config_id({"config_id": 4262}) == "4262"
+    assert extract_remote_config_id({"configId": "4263"}) == "4263"
+    assert extract_remote_config_id({"record": {"remote_config_id": 4265}}) == "4265"
+    assert extract_remote_config_id({"data": [{"id": 999}]}) == "999"
+    assert extract_remote_config_id(12345) == "12345"
+    assert extract_remote_config_id("67890") == "67890"
+    assert extract_remote_config_id(None) == ""
+    assert extract_remote_config_id(True) == ""
+    assert extract_remote_config_id(False) == ""
+    assert extract_remote_config_id({}) == ""
+    assert extract_remote_config_id("true") == ""
+    assert extract_remote_config_id("0") == ""
+    assert extract_remote_config_id(0) == ""
+    assert extract_remote_config_id({"code": 200, "msg": "ok"}) == ""
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("empty_data", [None, True, False, {}, ""])
+async def test_save_or_update_empty_data_reconciles_once_read_only(empty_data: Any) -> None:
+    cfg = ToolsEngineConfig(
+        api_base_url="https://tools.example.internal",
+        config_base_url="https://tools-sea.example.internal",
+        verify_base_url="https://verify.example.internal",
+    )
+    req = ToolsCompileRequest(
+        l2=_max_l2(),
+        config_version=5,
+        max_sdk_key="sdk",
+        market_platform="",
+        cha="google",
+    )
+    save_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/save_or_update").mock(
+        return_value=httpx.Response(200, json={"code": 200, "msg": "ok", "data": empty_data})
+    )
+    page_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/page").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "data": {
+                    "total": 1,
+                    "records": [
+                        {
+                            "id": 7788,
+                            "app_id": 99001,
+                            "config_version": 5,
+                            "cha": "google",
+                            "sub_id": None,
+                            "market_platform": "",
+                            "rule_id": None,
+                            "param_json": '{"platforms":[{"platform_name":"max"}]}',
+                        }
+                    ],
+                },
+            },
+        )
+    )
+    client = ToolsEngineClient(cfg, write_policy=WritePolicyConfig(enabled=True), token="tok")
+    result = await client.save_or_update(req, existing_configs=[])
+    assert result["remote_config_id"] == "7788"
+    assert result["reconciled_id"] is True
+    assert result["verify_url"].endswith("?app_id=99001&config_id=7788")
+    assert save_route.call_count == 1
+    assert page_route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_save_or_update_reconcile_ambiguous_or_error_never_replays() -> None:
+    cfg = ToolsEngineConfig(
+        api_base_url="https://tools.example.internal",
+        config_base_url="https://tools-sea.example.internal",
+        verify_base_url="https://verify.example.internal",
+    )
+    req = ToolsCompileRequest(l2=_max_l2(), config_version=5, max_sdk_key="sdk", market_platform="", cha="google")
+    save_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/save_or_update").mock(
+        return_value=httpx.Response(200, json={"code": 200, "data": None})
+    )
+    # Case 1: duplicate matching rows -> ambiguous, return empty without replaying write.
+    page_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/page").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "data": {
+                    "total": 2,
+                    "records": [
+                        {
+                            "id": 101,
+                            "app_id": 99001,
+                            "config_version": 5,
+                            "cha": "google",
+                            "market_platform": "",
+                            "rule_id": None,
+                            "param_json": '{"platforms":[{"platform_name":"max"}]}',
+                        },
+                        {
+                            "id": 102,
+                            "app_id": 99001,
+                            "config_version": 5,
+                            "cha": "google",
+                            "market_platform": "",
+                            "rule_id": None,
+                            "param_json": '{"platforms":[{"platform_name":"max"}]}',
+                        },
+                    ],
+                },
+            },
+        )
+    )
+    client = ToolsEngineClient(cfg, write_policy=WritePolicyConfig(enabled=True), token="tok")
+    res_ambig = await client.save_or_update(req, existing_configs=[])
+    assert res_ambig["remote_config_id"] == ""
+    assert res_ambig["reconciled_id"] is False
+    assert save_route.call_count == 1
+    assert page_route.call_count == 1
+
+    # Case 2: lookup returns 500 -> still reports saved, empty id, never replays write.
+    page_route.mock(return_value=httpx.Response(500, json={"msg": "boom"}))
+    res_err = await client.save_or_update(req, existing_configs=[])
+    assert res_err["status"] == "saved"
+    assert res_err["remote_config_id"] == ""
+    assert res_err["reconciled_id"] is False
+    assert save_route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_silent_reauth_strictly_read_only_never_on_write() -> None:
+    from aumo.core.errors import ExternalBlockerError, ExternalBlockerKind
+
+    cfg = ToolsEngineConfig(
+        api_base_url="https://tools.example.internal",
+        config_base_url="https://tools-sea.example.internal",
+        verify_base_url="https://verify.example.internal",
+    )
+    refresh_calls = 0
+
+    async def _fake_refresh() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return "fresh-token"
+
+    # Read path: 401 -> 1 silent refresh -> retry read succeeds.
+    page_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/page").mock(
+        side_effect=[
+            httpx.Response(401, json={"msg": "expired"}),
+            httpx.Response(200, json={"code": 200, "data": {"total": 0, "records": []}}),
+        ]
+    )
+    client = ToolsEngineClient(
+        cfg,
+        write_policy=WritePolicyConfig(enabled=True),
+        token="stale-token",
+        silent_reauth_callback=_fake_refresh,
+    )
+    rows = await client.list_ad_configs_for_app("99001")
+    assert rows == []
+    assert refresh_calls == 1
+    assert page_route.call_count == 2
+    assert page_route.calls[1].request.headers["token"] == "fresh-token"
+
+    # Write path: 401 MUST NOT invoke silent refresh callback or replay write.
+    save_route = respx.post("https://tools-sea.example.internal/api/business/oversea/ad/config/save_or_update").mock(
+        return_value=httpx.Response(401, json={"msg": "expired"})
+    )
+    with pytest.raises(ExternalBlockerError) as exc_info:
+        await client.save_or_update(
+            ToolsCompileRequest(l2=_max_l2(), config_version=5, max_sdk_key="sdk", market_platform=""),
+            existing_configs=[],
+        )
+    assert exc_info.value.kind == ExternalBlockerKind.TOOLS_FEISHU_QR
+    assert refresh_calls == 1
+    assert save_route.call_count == 1
+
+    # Write path pre-check read (existing_configs=None) also enforces auto_refresh=False.
+    page_route.mock(return_value=httpx.Response(401, json={"msg": "expired"}))
+    with pytest.raises(ExternalBlockerError) as pre_exc:
+        await client.save_or_update(
+            ToolsCompileRequest(l2=_max_l2(), config_version=5, max_sdk_key="sdk", market_platform=""),
+        )
+    assert pre_exc.value.kind == ExternalBlockerKind.TOOLS_FEISHU_QR
+    assert refresh_calls == 1
+
+    # Write path 502 MUST raise UncertainStateError and NEVER replay.
+    calls_before_502 = save_route.call_count
+    save_route.mock(return_value=httpx.Response(502, text="Bad Gateway"))
+    with pytest.raises(UncertainStateError):
+        await client.save_or_update(
+            ToolsCompileRequest(l2=_max_l2(), config_version=5, max_sdk_key="sdk", market_platform=""),
+            existing_configs=[],
+        )
+    assert save_route.call_count - calls_before_502 == 1
+
+
+def test_silent_auth_security_helpers() -> None:
+    import json
+
+    from aumo.tools_engine.auth import (
+        derive_allowed_hosts,
+        explicitly_requires_qr_text,
+        is_oauth_callback_url,
+        is_tools_engine_consent_text,
+        is_valid_storage_state,
+        parse_tools_user_info,
+        prepare_storage_state,
+        sha256_hex,
+        trim_storage_state,
+    )
+
+    hosts = derive_allowed_hosts("https://tools.example.internal")
+    assert "example.internal" in hosts
+    assert "feishu.cn" in hosts
+    assert "larksuite.com" in hosts
+
+    good_state = {
+        "cookies": [
+            {"name": "sid", "value": "x", "domain": ".example.internal"},
+            {"name": "lark", "value": "y", "domain": ".feishu.cn"},
+        ],
+        "origins": [
+            {
+                "origin": "https://tools.example.internal",
+                "localStorage": [
+                    {"name": "TOOLS_USER_INFO", "value": "{}"},
+                    {"name": "TOOLS_DICT_INFO", "value": "big"},
+                    {"name": "KEEP_ME", "value": "1"},
+                ],
+            }
+        ],
+    }
+    assert is_valid_storage_state(good_state, hosts) is True
+    assert is_valid_storage_state("/tmp/state.json", hosts) is False
+    assert is_valid_storage_state(
+        {"cookies": [{"name": "bad", "value": "1", "domain": "evil.test"}], "origins": []},
+        hosts,
+    ) is False
+
+    prepared = prepare_storage_state(good_state, force_reauth=True, web_origin="https://tools.example.internal")
+    assert prepared is not None
+    ls_names = [i["name"] for i in prepared["origins"][0]["localStorage"]]
+    assert "TOOLS_USER_INFO" not in ls_names
+    assert "KEEP_ME" in ls_names
+
+    trimmed = trim_storage_state(
+        {
+            "cookies": [
+                {"name": "ok", "value": "1", "domain": ".feishu.cn"},
+                {"name": "drop", "value": "2", "domain": "unrelated.invalid"},
+            ],
+            "origins": good_state["origins"],
+        },
+        hosts,
+    )
+    assert trimmed is not None
+    assert [c["name"] for c in trimmed["cookies"]] == ["ok"]
+    assert all(i["name"] != "TOOLS_DICT_INFO" for i in trimmed["origins"][0]["localStorage"])
+
+    raw_ui = json.dumps({"state": {"userInfo": {"token": "new-valid-tok-123", "email": "u@example.test", "secret": "drop"}}})
+    parsed = parse_tools_user_info(raw_ui, previous_token_sha256=sha256_hex("old-tok-123"))
+    assert parsed is not None
+    assert parsed["token"] == "new-valid-tok-123"
+    assert "secret" not in parsed["user_info"]
+    assert parse_tools_user_info(raw_ui, previous_token_sha256=sha256_hex("new-valid-tok-123")) is None
+
+    assert explicitly_requires_qr_text("免扫码授权") is False
+    assert explicitly_requires_qr_text("请使用飞书扫码登录") is True
+    assert is_tools_engine_consent_text("ToolsEngine 请求使用以下账号进行授权") is True
+    assert is_oauth_callback_url("https://tools.example.internal/tools-engine-web/login?code=abc") is True
+    assert is_oauth_callback_url("https://tools.example.internal/tools-engine-web/login") is False
+
+
+@pytest.mark.asyncio
+async def test_refresh_tools_session_silent_boundaries(tmp_path: Any) -> None:
+    from aumo.core.crypto import build_secrets_provider, generate_master_key_b64
+    from aumo.core.errors import ExternalBlockerError, ExternalBlockerKind
+    from aumo.tools_engine.auth import ToolsSilentAuthResult, refresh_tools_session_silent
+    from aumo.tools_engine.session import load_tools_session, save_tools_session
+
+    secrets = build_secrets_provider("env", generate_master_key_b64())
+    session_path = tmp_path / "tools-engine-session.enc"
+    cfg = ToolsEngineConfig(api_base_url="https://tools.example.internal")
+    save_tools_session(
+        session_path,
+        {
+            "version": 2,
+            "token": "old-token-123",
+            "user_info": {"email": "a@example.test"},
+            "storage_state": {"cookies": [], "origins": []},
+        },
+        secrets,
+    )
+
+    reauth_called = 0
+
+    async def _reauth_ok(state: Any, auth_cfg: Any) -> ToolsSilentAuthResult:
+        nonlocal reauth_called
+        reauth_called += 1
+        return ToolsSilentAuthResult(
+            ok=True,
+            code="ok",
+            message="ok",
+            token="refreshed-token-456",
+            user_info={"email": "a@example.test"},
+            storage_state={"cookies": [{"name": "c", "value": "1", "domain": ".feishu.cn"}], "origins": []},
+        )
+
+    async def _verify_ok(tok: str) -> bool:
+        return tok == "old-token-123"
+
+    async def _verify_fail(tok: str) -> bool:
+        return False
+
+    # L1 valid -> skips headless browser completely.
+    tok = await refresh_tools_session_silent(
+        session_path, secrets, cfg, verify_token_fn=_verify_ok, reauth_fn=_reauth_ok
+    )
+    assert tok == "old-token-123"
+    assert reauth_called == 0
+
+    # L1 invalid -> headless silent refresh persists encrypted new token.
+    tok2 = await refresh_tools_session_silent(
+        session_path, secrets, cfg, verify_token_fn=_verify_fail, reauth_fn=_reauth_ok
+    )
+    assert tok2 == "refreshed-token-456"
+    assert reauth_called == 1
+    assert "refreshed-token-456" not in session_path.read_text(encoding="utf-8")
+    assert load_tools_session(session_path, secrets)["token"] == "refreshed-token-456"
+
+    # QR required -> fail-closed ExternalBlockerError(TOOLS_FEISHU_QR).
+    async def _reauth_qr(state: Any, auth_cfg: Any) -> ToolsSilentAuthResult:
+        return ToolsSilentAuthResult(ok=False, code="scan_required", message="QR required")
+
+    with pytest.raises(ExternalBlockerError) as exc_info:
+        await refresh_tools_session_silent(
+            session_path, secrets, cfg, verify_token_fn=_verify_fail, reauth_fn=_reauth_qr
+        )
+    assert exc_info.value.kind == ExternalBlockerKind.TOOLS_FEISHU_QR

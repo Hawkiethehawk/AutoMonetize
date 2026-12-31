@@ -27,7 +27,11 @@ from aumo.platforms.base import (
     PlatformCapabilities,
     enforce_no_sub_dime_waterfall_floor,
 )
-from aumo.platforms.browser_runtime import BrowserDriver, PlaywrightBrowserDriver
+from aumo.platforms.browser_runtime import (
+    BrowserDriver,
+    PlaywrightBrowserDriver,
+    notify_session_refreshed,
+)
 
 BIGO_API_BASE = "https://www.bigossp.com"
 _FORMAT_TO_BIGO: dict[AdFormat, int] = {
@@ -86,6 +90,10 @@ class BigoAdapter(BaseNetworkAdapter):
         raw = self.ctx.credentials.get("browser_session")
         return raw if isinstance(raw, dict) else None
 
+    def _browser_credentials(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("login_password") or self.ctx.credentials.get("browser")
+        return raw if isinstance(raw, dict) else None
+
     async def create_app(self, req: AppCreateRequest, *, via_api: bool = False) -> AppReceipt:
         self._require_write("create_app")
         if via_api or self._allow_api_app_create:
@@ -111,8 +119,9 @@ class BigoAdapter(BaseNetworkAdapter):
                 "screenDirection": 1 if req.screen_orientation == 2 else 0,
             },
             storage_state=self._browser_storage_state(),
-            credentials=self.ctx.credentials.get("browser"),
+            credentials=self._browser_credentials(),
         )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
         if not res.ok:
             if res.error_code in ("browser_handler_not_bound", "session_expired", "captcha_required"):
                 raise ExternalBlockerError(
@@ -219,6 +228,47 @@ class BigoAdapter(BaseNetworkAdapter):
                 name=req.name,
                 ad_format=req.ad_format,
             )
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def list_slots(self, app_code: str, *, page_size: int = 100) -> list[dict[str, Any]]:
+        """Read-only paginated fetch of BIGO Inventory API slots for an approved app."""
+        client, owns = self._client()
+        slots: list[dict[str, Any]] = []
+        page_no = 1
+        try:
+            while True:
+                await self._pace()
+                resp = await client.post(
+                    f"{BIGO_API_BASE}/open/slot/list",
+                    headers=self._slot_api_headers(),
+                    json={"appCode": str(app_code), "pageNo": page_no, "pageSize": page_size},
+                )
+                data = resp.json()
+                status_val = data.get("status")
+                if (status_val is not None and status_val != 0) or data.get("code") not in (
+                    0,
+                    200,
+                    "0",
+                    "200",
+                    100,
+                    "100",
+                ):
+                    raise ValidationBlockedError(f"BIGO slot/list error: {data}")
+                raw_info = data.get("result")
+                if not isinstance(raw_info, dict):
+                    raw_info = data.get("data")
+                info = raw_info if isinstance(raw_info, dict) else {}
+                batch = info.get("list")
+                if not isinstance(batch, list) or not batch:
+                    break
+                slots.extend(item for item in batch if isinstance(item, dict))
+                total = info.get("total")
+                if len(batch) < page_size or (isinstance(total, int) and len(slots) >= total):
+                    break
+                page_no += 1
+            return slots
         finally:
             if owns:
                 await client.aclose()

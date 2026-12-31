@@ -1,10 +1,10 @@
 `Status: approved (2026-12-30)`
 
-# AuMo v2 Clean-Room Architecture Specification
+# AuMo Clean-Room Architecture Specification
 
 ## 1. Goals & Scope
 
-AuMo v2 is a clean-room refactor replacing the bloated legacy dual-repository setup with a single-stack Python 3.12+ modular automation engine suitable for internal company-wide deployment.
+AuMo is a clean-room refactor replacing the bloated legacy dual-repository setup with a single-stack Python 3.12+ modular automation engine suitable for internal company-wide deployment.
 
 - **Single runtime stack (D3b)**: Python 3.12+ (`FastAPI`, `Typer`, `Pydantic v2`, `httpx`, `cryptography`, `keyring`, `PyYAML`, `Playwright for Python`). Zero Node.js runtime requirement for end users.
 - **Zero hardcoded business data (D1)**: Company domains, Feishu Bitable IDs, account aliases, product IDs, and templates live externally in `.env` and `config/`.

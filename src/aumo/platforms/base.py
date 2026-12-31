@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -321,6 +321,7 @@ class AdapterContext:
     rate_limiter: RateLimiter = field(default_factory=TokenBucketRateLimiter)
     http_client: httpx.AsyncClient | None = None
     disabled_platforms: tuple[str, ...] = ("meta", "moloco")
+    on_session_refreshed: Callable[[dict[str, Any]], None] | None = None
 
 
 class BasePlatformAdapter:

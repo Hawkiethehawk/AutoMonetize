@@ -1,4 +1,4 @@
-"""Monetization monitoring, change ledger, and read-only analytics for AuMo v2."""
+"""Monetization monitoring, change ledger, and read-only analytics for AuMo."""
 
 from aumo.monety.ledger import ChangeLedger
 from aumo.monety.max_report_adapter import (

@@ -1,6 +1,6 @@
 # External Template Bundles Directory
 
-Place sanitized 5-layer atomic template YAML files here when importing into your AuMo v2 instance.
+Place sanitized 5-layer atomic template YAML files here when importing into your AuMo instance.
 
 Supported atom layers:
 - `l1_account_profile`: Category -> multi-entity account profile references

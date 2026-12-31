@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -40,6 +41,8 @@ class AtomSaveBody(BaseModel):
     version: int = Field(default=1, ge=1)
     is_active: bool = True
     spec: dict[str, Any] = Field(default_factory=dict)
+    original_atom_key: str | None = None
+    original_version: int | None = None
 
 
 class DiffBody(BaseModel):
@@ -84,6 +87,103 @@ def save_atom(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={"layer": body.layer, "errors": exc.errors()},
         ) from exc
+
+    orig_key = (body.original_atom_key or "").strip()
+    orig_ver = int(body.original_version) if body.original_version is not None else body.version
+    is_rename = bool(orig_key) and (orig_key, orig_ver) != (body.atom_key, body.version)
+
+    if is_rename:
+        now = datetime.now(UTC).isoformat()
+        with ctx.db.transaction() as conn:
+            conflict = conn.execute(
+                "SELECT id FROM template_atoms WHERE atom_key = ? AND version = ?;",
+                (body.atom_key, body.version),
+            ).fetchone()
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Atom {body.atom_key}@{body.version} already exists",
+                )
+            cur = conn.execute(
+                """
+                UPDATE template_atoms
+                SET atom_key = ?, version = ?, layer = ?, name = ?, platform = ?,
+                    spec_json = ?, is_active = ?, updated_at = ?
+                WHERE atom_key = ? AND version = ?;
+                """,
+                (
+                    body.atom_key,
+                    body.version,
+                    body.layer,
+                    body.name,
+                    body.platform,
+                    json.dumps(validated, ensure_ascii=False),
+                    int(body.is_active),
+                    now,
+                    orig_key,
+                    orig_ver,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Atom {orig_key}@{orig_ver} not found",
+                )
+            old_ref = f"{orig_key}@{orig_ver}"
+            new_ref = f"{body.atom_key}@{body.version}"
+            brows = conn.execute(
+                "SELECT id, atom_refs_json FROM template_bundles;"
+            ).fetchall()
+            for brow in brows:
+                raw_refs = str(brow["atom_refs_json"] or "{}")
+                try:
+                    refs = json.loads(raw_refs)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(refs, dict):
+                    continue
+                changed = False
+                for field in (
+                    "l2_placement_refs",
+                    "l3_traffic_group_refs",
+                    "l4_source_floor_refs",
+                    "l5_tools_space_refs",
+                ):
+                    items = refs.get(field)
+                    if not isinstance(items, list):
+                        continue
+                    next_items = [
+                        new_ref if item in (old_ref, orig_key) else item
+                        for item in items
+                    ]
+                    if next_items != items:
+                        refs[field] = next_items
+                        changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE template_bundles SET atom_refs_json = ?, updated_at = ? WHERE id = ?;",
+                        (json.dumps(refs, ensure_ascii=False), now, int(brow["id"])),
+                    )
+            row = conn.execute(
+                "SELECT * FROM template_atoms WHERE atom_key = ? AND version = ?;",
+                (body.atom_key, body.version),
+            ).fetchone()
+        saved = dict(row) if row is not None else {}
+        saved["spec"] = json.loads(saved.pop("spec_json", "{}") or "{}")
+        saved["is_active"] = bool(saved.get("is_active"))
+        AuditRepo(ctx.db).record(
+            action="template.atom.save",
+            target_type="template_atom",
+            target_id=f"{body.atom_key}@{body.version}",
+            status="ok",
+            actor="webui",
+            detail={
+                "layer": body.layer,
+                "platform": body.platform,
+                "renamed_from": old_ref,
+            },
+        )
+        return {"atom": saved}
 
     saved = TemplateRepo(ctx.db).save_atom(
         atom_key=body.atom_key,

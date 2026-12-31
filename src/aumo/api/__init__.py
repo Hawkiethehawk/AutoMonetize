@@ -1,4 +1,4 @@
-"""Minimalist 3+2 FastAPI backend for AuMo v2."""
+"""Minimalist 2+2 FastAPI backend for AuMo."""
 
 from aumo.api.app import create_app
 

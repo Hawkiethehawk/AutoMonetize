@@ -1,4 +1,4 @@
-"""Cross-platform AES-256-GCM envelope encryption for AuMo v2 secrets.
+"""Cross-platform AES-256-GCM envelope encryption for AuMo secrets.
 
 Replaces legacy Windows DPAPI, PowerShell CliXML, and plaintext OAuth files.
 Supports:

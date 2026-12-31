@@ -1,4 +1,4 @@
-"""Stateless FastAPI app factory for the AuMo v2 3+2 console."""
+"""Stateless FastAPI app factory for the AuMo console."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def create_app(settings: AumoSettings | None = None) -> FastAPI:
     db.ensure_initialized()
 
     app = FastAPI(
-        title="AuMo v2 Console API",
+        title="AuMo Console API",
         version=__version__,
         docs_url="/api/docs",
         redoc_url=None,
@@ -72,7 +72,7 @@ def create_app(settings: AumoSettings | None = None) -> FastAPI:
         return JSONResponse(
             status_code=200,
             content={
-                "service": "AuMo v2 Console API",
+                "service": "AuMo Console API",
                 "version": __version__,
                 "static_ui_ready": False,
                 "hint": "Build webui/ into src/aumo/api/static/ to enable the embedded console.",

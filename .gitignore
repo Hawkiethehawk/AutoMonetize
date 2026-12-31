@@ -15,6 +15,7 @@ build/
 !.env.example
 config/
 data/
+local-docs/
 output/
 scripts/
 *.db

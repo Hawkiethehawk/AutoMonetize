@@ -1,4 +1,4 @@
-# AuMo v2 Platform API Reference Library
+# AuMo Platform API Reference Library
 
 Single source of truth for all **3 mediation aggregators** and **9 active ad networks** (plus retired/manual reference notes). Every platform document follows a uniform **9-section specification** aligned directly with `src/aumo/platforms/` contract guards.
 

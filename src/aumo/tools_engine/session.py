@@ -47,3 +47,15 @@ def load_tools_session_token(
     data = load_tools_session(session_path, secrets, aad=aad)
     token = data.get("token")
     return token.strip() if isinstance(token, str) else ""
+
+
+def load_tools_session_storage_state(
+    session_path: Path,
+    secrets: SecretsProvider,
+    *,
+    aad: str = TOOLS_SESSION_AAD,
+) -> dict[str, Any] | None:
+    """Return the decrypted in-memory Playwright `storage_state` dict, if present."""
+    data = load_tools_session(session_path, secrets, aad=aad)
+    state = data.get("storage_state")
+    return state if isinstance(state, dict) else None

@@ -15,7 +15,12 @@ import httpx
 
 from aumo.auth.middleware import AuthMiddleware
 from aumo.core.config import ExternalYamlConfig
-from aumo.core.errors import ExternalBlockerError, ExternalBlockerKind, ValidationBlockedError
+from aumo.core.errors import (
+    AumoError,
+    ExternalBlockerError,
+    ExternalBlockerKind,
+    ValidationBlockedError,
+)
 from aumo.core.models import (
     AdFormat,
     AggregatorId,
@@ -200,14 +205,21 @@ class OrchestratorWiring:
         """Instantiate the concrete platform adapter with resolved account credentials."""
         acct = self.resolve_account(profile_slug, platform)
         meta = dict(acct["metadata"])
+        account_id = int(acct["account_id"])
+
+        def _persist_browser_session(state: dict[str, Any], _aid: int = account_id) -> None:
+            if isinstance(state, dict) and state:
+                self._account_repo.put_secret(_aid, "browser_session", state)
+
         ctx = AdapterContext(
-            account_id=int(acct["account_id"]),
+            account_id=account_id,
             credentials=dict(acct["credentials"]),
             write_policy=self._config.write_policy,
             auth=self._auth,
             rate_limiter=self._rate_limiter,
             http_client=self._http_client,
             disabled_platforms=tuple(self._config.platform_policies.disabled_platforms),
+            on_session_refreshed=_persist_browser_session,
         )
         ext_id = str(acct["external_account_id"])
         creds = dict(acct["credentials"])
@@ -718,12 +730,18 @@ class OrchestratorWiring:
 
                 for market, rule_id in combos:
                     is_organic_row = market == ""
+                    override_organic_31000003 = request.get("organic_only_31000003")
+                    effective_organic_only_31000003 = (
+                        bool(override_organic_31000003)
+                        if override_organic_31000003 is not None
+                        else bool(tspec.organic_only_31000003)
+                    )
                     cards: list[ToolsSpaceCard] = []
                     for raw_card in tspec.cards:
                         raw_space_ids = [str(s) for s in raw_card["space_ids"]]
                         if (
                             is_organic_row
-                            and tspec.organic_only_31000003
+                            and effective_organic_only_31000003
                             and str(raw_card["primary_space_id"]) != "31000003"
                             and "31000003" not in raw_space_ids
                         ):
@@ -912,6 +930,7 @@ class OrchestratorWiring:
                     for u in l2_spec.units:
                         fmt_by_role[u.role] = u.ad_format
 
+                pangle_pending: list[tuple[str, PlacementCreateRequest, float | None]] = []
                 for src in sources:
                     ad_fmt = fmt_by_role.get(src.placement_role, AdFormat.REWARDED)
                     # Cross-network mix_format: Unity has no native app_open API slot,
@@ -951,13 +970,16 @@ class OrchestratorWiring:
                             floor_usd=floor,
                             render_type=1,
                         )
+                        if plat == "pangle":
+                            pangle_pending.append((role_key, req, floor))
+                            continue
                         rcpt = await adapter.create_placement(req)  # type: ignore[attr-defined]
                         self._asset_repo.upsert_asset(
                             app_id=app_id,
                             platform=plat,
                             account_id=int(acct["account_id"]),
                             asset_layer="l3_source",
-                            asset_role=f"{src.placement_role}:{i}",
+                            asset_role=role_key,
                             external_id=rcpt.external_id,
                             external_secondary_id=str(rcpt.external_secondary_id or ""),
                             ad_format=ad_fmt.value,
@@ -965,6 +987,89 @@ class OrchestratorWiring:
                             payload={"name": name, "bidding": src.bidding, "floor_usd": floor},
                         )
                         created_units.append(rcpt.external_id)
+
+                if plat == "pangle" and pangle_pending:
+                    assert isinstance(adapter, PangleAdapter)
+                    if len(pangle_pending) == 1:
+                        role_key, req, floor = pangle_pending[0]
+                        rcpt = await adapter.create_placement(req)
+                        self._asset_repo.upsert_asset(
+                            app_id=app_id,
+                            platform=plat,
+                            account_id=int(acct["account_id"]),
+                            asset_layer="l3_source",
+                            asset_role=role_key,
+                            external_id=rcpt.external_id,
+                            external_secondary_id=str(rcpt.external_secondary_id or ""),
+                            ad_format=req.ad_format.value,
+                            mix_format=req.mix_format.value,
+                            payload={"name": req.name, "bidding": req.bidding, "floor_usd": floor},
+                        )
+                        created_units.append(rcpt.external_id)
+                    else:
+                        item_by_name = {req.name: (rk, req, flr) for rk, req, flr in pangle_pending}
+                        try:
+                            batch_receipts = await adapter.create_placements_batch(
+                                [req for _, req, _ in pangle_pending]
+                            )
+                        except AumoError as exc:
+                            partial_created = (
+                                exc.details.get("created") if isinstance(exc.details, dict) else None
+                            )
+                            if isinstance(partial_created, list):
+                                for item in partial_created:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    p_ext_id = str(item.get("external_id") or "").strip()
+                                    p_name = str(item.get("name") or "").strip()
+                                    matched = item_by_name.get(p_name)
+                                    if not p_ext_id or matched is None:
+                                        continue
+                                    m_rk, m_req, m_flr = matched
+                                    self._asset_repo.upsert_asset(
+                                        app_id=app_id,
+                                        platform=plat,
+                                        account_id=int(acct["account_id"]),
+                                        asset_layer="l3_source",
+                                        asset_role=m_rk,
+                                        external_id=p_ext_id,
+                                        external_secondary_id=str(item.get("external_secondary_id") or ""),
+                                        ad_format=m_req.ad_format.value,
+                                        mix_format=m_req.mix_format.value,
+                                        payload={"name": m_req.name, "bidding": m_req.bidding, "floor_usd": m_flr},
+                                    )
+                            raise
+                        for (role_key, req, floor), rcpt in zip(pangle_pending, batch_receipts, strict=True):
+                            self._asset_repo.upsert_asset(
+                                app_id=app_id,
+                                platform=plat,
+                                account_id=int(acct["account_id"]),
+                                asset_layer="l3_source",
+                                asset_role=role_key,
+                                external_id=rcpt.external_id,
+                                external_secondary_id=str(rcpt.external_secondary_id or ""),
+                                ad_format=req.ad_format.value,
+                                mix_format=req.mix_format.value,
+                                payload={"name": req.name, "bidding": req.bidding, "floor_usd": floor},
+                            )
+                            created_units.append(rcpt.external_id)
+                if created_units and l1_rows and str(l1_rows[0].get("status") or "") == "pending_review":
+                    l1_row = l1_rows[0]
+                    l1_payload = self._parse_asset_payload(l1_row)
+                    l1_payload["raw_status"] = "2"
+                    self._asset_repo.upsert_asset(
+                        app_id=app_id,
+                        platform=plat,
+                        account_id=int(l1_row.get("account_id") or acct["account_id"]),
+                        asset_layer="l1_app",
+                        asset_role=str(l1_row.get("asset_role") or "app"),
+                        external_id=str(l1_row["external_id"]),
+                        external_secondary_id=str(l1_row.get("external_secondary_id") or ""),
+                        ad_format=str(l1_row.get("ad_format") or ""),
+                        mix_format=str(l1_row.get("mix_format") or ""),
+                        status="active",
+                        payload=l1_payload,
+                    )
                 return {"platform": plat, "created_units": created_units, "count": len(created_units)}
 
             # -------- Branch B2: Aggregator L3 bindings / groups / sources --------

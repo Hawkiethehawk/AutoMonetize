@@ -12,11 +12,147 @@ import asyncio
 import re
 from typing import TYPE_CHECKING, Any, cast
 
+from aumo.platforms.browser_runtime import (
+    CHALLENGE_SELECTOR,
+    extract_login_credentials,
+    is_valid_storage_state,
+)
+
 if TYPE_CHECKING:
     from aumo.platforms.browser_runtime import BrowserActionResult
 
 BIGO_ORIGIN = "https://www.bigossp.com"
 _APP_ID_RE = re.compile(r"^[1-9][0-9]{3,16}$")
+
+
+def _sanitize_bigo_storage_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Strip BIGO's reversible password cookie (`ACCOUNT_KEY`) from in-memory `storage_state`."""
+    raw_cookies = state.get("cookies")
+    if not isinstance(raw_cookies, list):
+        return dict(state)
+    filtered = [c for c in raw_cookies if not (isinstance(c, dict) and c.get("name") == "ACCOUNT_KEY")]
+    return {**state, "cookies": filtered}
+
+
+async def _bigo_has_challenge(page: Any) -> bool:
+    return bool(await page.locator(CHALLENGE_SELECTOR).count() > 0)
+
+
+async def _bigo_auto_login(
+    page: Any,
+    context: Any,
+    login_creds: tuple[str, str],
+    *,
+    timeout_seconds: float,
+) -> tuple[dict[str, Any] | None, BrowserActionResult | None]:
+    """Perform BIGO native salted password login; fail closed on CAPTCHA/OTP gates."""
+    from aumo.platforms.browser_runtime import BrowserActionResult
+
+    username, password = login_creds
+    login_events: list[tuple[bool, str, str]] = []
+    identity_ok: list[bool] = []
+
+    async def _on_login_response(resp: Any) -> None:
+        url = str(resp.url)
+        if "/account/login" in url and resp.request.method == "POST":
+            if resp.status in (401, 403):
+                login_events.append((False, "login_failed", f"BIGO login rejected (HTTP {resp.status})"))
+                return
+            try:
+                payload = await resp.json()
+            except Exception:
+                login_events.append((False, "login_failed", f"BIGO login non-JSON response (HTTP {resp.status})"))
+                return
+            if not isinstance(payload, dict) or payload.get("status") != 0:
+                code = str(payload.get("code") or "") if isinstance(payload, dict) else ""
+                msg = str(payload.get("msg") or payload.get("message") or "") if isinstance(payload, dict) else ""
+                low = f"{code} {msg}".lower()
+                if any(tok in low for tok in ("captcha", "verify", "slider", "challenge", "otp", "robot")):
+                    login_events.append((False, "captcha_required", f"BIGO login challenge required ({msg or code})"))
+                else:
+                    login_events.append((False, "login_failed", f"BIGO login rejected: code={code} msg={msg}"))
+                return
+            login_events.append((True, "", ""))
+        elif "/union/account/getAccountInfo" in url:
+            if resp.status != 200:
+                return
+            try:
+                payload = await resp.json()
+            except Exception:
+                return
+            if isinstance(payload, dict) and payload.get("status") == 0:
+                identity_ok.append(True)
+
+    page.on("response", _on_login_response)
+    try:
+        await page.goto(f"{BIGO_ORIGIN}/login", wait_until="domcontentloaded")
+        if await _bigo_has_challenge(page):
+            return None, BrowserActionResult(
+                ok=False,
+                error_code="captcha_required",
+                error_message="BIGO login requires CAPTCHA/human verification; failing closed",
+            )
+
+        pw_input = page.locator(".login input#password:visible, input#password:visible")
+        await pw_input.first.wait_for(state="visible", timeout=timeout_seconds * 1000.0)
+        if await _bigo_has_challenge(page):
+            return None, BrowserActionResult(
+                ok=False,
+                error_code="captcha_required",
+                error_message="BIGO login requires CAPTCHA/human verification; failing closed",
+            )
+
+        email_input = page.locator(".login input#email:visible, input#email:visible")
+        submit_btn = page.locator('.login form button[type="submit"]:visible')
+        remember_box = page.locator('.login-additional input[type="checkbox"]')
+        if await email_input.count() < 1 or await pw_input.count() < 1 or await submit_btn.count() < 1:
+            return None, BrowserActionResult(
+                ok=False,
+                error_code="login_form_unavailable",
+                error_message="BIGO login form controls not visible",
+            )
+
+        # Prevent BIGO from storing reversible Base64 password in `ACCOUNT_KEY`.
+        if await remember_box.count() == 1:
+            await remember_box.set_checked(False)
+
+        await email_input.first.fill(username)
+        await pw_input.first.fill(password)
+        if await _bigo_has_challenge(page):
+            return None, BrowserActionResult(
+                ok=False,
+                error_code="captcha_required",
+                error_message="BIGO login requires CAPTCHA/human verification; failing closed",
+            )
+
+        await submit_btn.first.click()
+        max_polls = max(1, int(timeout_seconds / 0.25))
+        login_accepted = False
+        for _ in range(max_polls):
+            if await _bigo_has_challenge(page):
+                return None, BrowserActionResult(
+                    ok=False,
+                    error_code="captcha_required",
+                    error_message="BIGO login triggered CAPTCHA/OTP challenge; failing closed",
+                )
+            for ok_flag, err_code, err_msg in login_events:
+                if not ok_flag:
+                    return None, BrowserActionResult(ok=False, error_code=err_code, error_message=err_msg)
+                login_accepted = True
+            cur_url = page.url.lower()
+            landed = ("/media/app" in cur_url or "/index" in cur_url) and "login" not in cur_url
+            if login_accepted and (identity_ok or landed):
+                raw_state = dict(await context.storage_state())
+                return _sanitize_bigo_storage_state(raw_state), None
+            await asyncio.sleep(0.25)
+
+        return None, BrowserActionResult(
+            ok=False,
+            error_code="session_expired",
+            error_message="BIGO auto-login timed out before session verification",
+        )
+    finally:
+        page.remove_listener("response", _on_login_response)
 
 
 def normalize_bigo_mediation_labels(raw_mediations: list[str] | None) -> list[str]:
@@ -75,18 +211,20 @@ async def run_bigo_action(
     """Execute BIGO portal action via Playwright Chromium/Edge with in-memory `storage_state`."""
     from aumo.platforms.browser_runtime import BrowserActionResult
 
-    _ = credentials
-    if not isinstance(storage_state, dict) or not storage_state.get("cookies"):
-        return BrowserActionResult(
-            ok=False,
-            error_code="session_expired",
-            error_message="BIGO browser_session storage_state is missing; re-login required",
-        )
-    if action not in ("probe_session", "create_app_gp_import"):
+    if action not in ("probe_session", "login", "create_app_gp_import"):
         return BrowserActionResult(
             ok=False,
             error_code="unsupported_action",
             error_message=f"Unsupported BIGO browser action: {action!r}",
+        )
+
+    has_state = is_valid_storage_state(storage_state)
+    login_creds = extract_login_credentials(credentials)
+    if not has_state and login_creds is None:
+        return BrowserActionResult(
+            ok=False,
+            error_code="session_expired",
+            error_message="BIGO browser_session storage_state is missing; re-login required",
         )
 
     from playwright.async_api import async_playwright
@@ -97,12 +235,14 @@ async def run_bigo_action(
             launch_kwargs["channel"] = browser_channel
         browser = await pw.chromium.launch(**launch_kwargs)
         try:
-            context = await browser.new_context(
-                storage_state=cast(Any, storage_state),
-                service_workers="block",
-                accept_downloads=False,
-                locale="en-US",
-            )
+            ctx_kwargs: dict[str, Any] = {
+                "service_workers": "block",
+                "accept_downloads": False,
+                "locale": "en-US",
+            }
+            if has_state:
+                ctx_kwargs["storage_state"] = cast(Any, storage_state)
+            context = await browser.new_context(**ctx_kwargs)
             context.set_default_timeout(timeout_seconds * 1000.0)
             page = await context.new_page()
 
@@ -110,6 +250,7 @@ async def run_bigo_action(
             session_error: list[tuple[str, str]] = []
             imported_meta: dict[str, Any] = {}
             create_reply: dict[str, Any] = {}
+            refreshed_state: dict[str, Any] | None = None
 
             async def _on_response(resp: Any) -> None:
                 url = str(resp.url)
@@ -144,8 +285,9 @@ async def run_bigo_action(
                     create_reply["http_status"] = resp.status
                     create_reply["payload"] = payload
 
-            page.on("response", _on_response)
-            try:
+            async def _verify_media_session() -> None:
+                profile_headers.clear()
+                session_error.clear()
                 await page.goto(f"{BIGO_ORIGIN}/media/app", wait_until="domcontentloaded")
                 for _ in range(120):
                     if profile_headers or session_error:
@@ -156,18 +298,63 @@ async def run_bigo_action(
                         break
                     await asyncio.sleep(0.25)
 
-                if session_error:
-                    err_code, err_msg = session_error[0]
-                    return BrowserActionResult(ok=False, error_code=err_code, error_message=err_msg)
-                if not profile_headers:
+            page.on("response", _on_response)
+            try:
+                if has_state:
+                    await _verify_media_session()
+
+                need_relogin = (not has_state) or bool(session_error) or (not profile_headers)
+                if need_relogin:
+                    err_code, err_msg = (
+                        session_error[0]
+                        if session_error
+                        else ("session_expired", "BIGO account session not verified; re-login required")
+                    )
+                    if login_creds is None:
+                        return BrowserActionResult(ok=False, error_code=err_code, error_message=err_msg)
+                    refreshed_state, login_err = await _bigo_auto_login(
+                        page,
+                        context,
+                        login_creds,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    if login_err is not None:
+                        return login_err
+                    if action == "login":
+                        return BrowserActionResult(
+                            ok=True,
+                            data={"session_verified": True, "relogged_in": True},
+                            storage_state=refreshed_state,
+                        )
+                    await _verify_media_session()
+                    if session_error:
+                        err_code, err_msg = session_error[0]
+                        return BrowserActionResult(
+                            ok=False,
+                            error_code=err_code,
+                            error_message=err_msg,
+                            storage_state=refreshed_state,
+                        )
+                    if not profile_headers:
+                        return BrowserActionResult(
+                            ok=False,
+                            error_code="session_expired",
+                            error_message="BIGO account session not verified after auto-login",
+                            storage_state=refreshed_state,
+                        )
+                elif action == "login":
                     return BrowserActionResult(
-                        ok=False,
-                        error_code="session_expired",
-                        error_message="BIGO account session not verified; re-login required",
+                        ok=True,
+                        data={"session_verified": True, "relogged_in": False},
+                        storage_state=_sanitize_bigo_storage_state(dict(await context.storage_state())),
                     )
 
                 if action == "probe_session":
-                    return BrowserActionResult(ok=True, data={"session_verified": True})
+                    return BrowserActionResult(
+                        ok=True,
+                        data={"session_verified": True, "relogged_in": refreshed_state is not None},
+                        storage_state=refreshed_state,
+                    )
 
                 pkg_name = str(params.get("pkgName") or "").strip()
                 app_name = str(params.get("name") or "").strip()
@@ -207,6 +394,7 @@ async def run_bigo_action(
                             "status": str(existing.get("status") or "1"),
                             "reused": True,
                         },
+                        storage_state=refreshed_state,
                     )
 
                 # Semantic GP import form flow (aligned with verified BIGO console DOM)
@@ -233,6 +421,7 @@ async def run_bigo_action(
                         ok=False,
                         error_code="gp_import_unverified",
                         error_message="BIGO Google Play store import did not return verified icon/category",
+                        storage_state=refreshed_state,
                     )
 
                 await modal.locator("input[id=name]").fill(app_name)
@@ -291,12 +480,17 @@ async def run_bigo_action(
                     create_reply.get("payload"),
                 )
                 if not ok:
-                    return BrowserActionResult(ok=False, error_code=err_code, error_message=err_msg)
-                new_state = await context.storage_state()
+                    return BrowserActionResult(
+                        ok=False,
+                        error_code=err_code,
+                        error_message=err_msg,
+                        storage_state=refreshed_state,
+                    )
+                new_state = _sanitize_bigo_storage_state(dict(await context.storage_state()))
                 return BrowserActionResult(
                     ok=True,
                     data={"appCode": app_code, "status": "1"},
-                    storage_state=dict(new_state),
+                    storage_state=new_state,
                 )
             finally:
                 await page.close()

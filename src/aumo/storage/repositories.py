@@ -1,4 +1,4 @@
-"""Typed CRUD repositories for the 12-table AuMo v2 SQLite schema."""
+"""Typed CRUD repositories for the 12-table AuMo SQLite schema."""
 
 from __future__ import annotations
 

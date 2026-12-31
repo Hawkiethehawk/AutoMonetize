@@ -1,9 +1,9 @@
 ---
 name: aumo-monitor
-description: Use when checking AuMo v2 monetization status, active monitor profiles, change-attribution batches, ADX 66 scoped items, or exporting redacted monitoring reports via the read-only aumo monety CLI.
+description: Use when checking AuMo monetization status, active monitor profiles, change-attribution batches, ADX 66 scoped items, or exporting redacted monitoring reports via the read-only aumo monety CLI.
 ---
 
-# AuMo v2 变现监控与变更归因路由
+# AuMo 变现监控与变更归因路由
 
 本 Skill 仅调用只读 `aumo monety` CLI 查询监控状态、变更账本与导出脱敏报告。
 

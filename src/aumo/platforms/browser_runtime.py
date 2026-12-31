@@ -8,8 +8,56 @@ Replaces all 72 legacy Node.js `.cjs` scripts with a single clean Python protoco
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+CHALLENGE_SELECTOR = (
+    'input[autocomplete="one-time-code"]:visible,'
+    'input[name="passCode"]:visible,'
+    'input[name*="captcha" i]:visible,'
+    'input[id*="captcha" i]:visible,'
+    'input[name*="otp" i]:visible,'
+    'iframe[src*="captcha" i]:visible,'
+    'iframe[src*="challenge" i]:visible,'
+    '.geetest_panel:visible,.geetest_holder:visible,'
+    '.cf-turnstile:visible,'
+    '[class*="captcha_verify"]:visible,'
+    '[class*="secsdk-captcha"]:visible,'
+    '[data-se="factor-list"]:visible,'
+    '[data-se="o-form-input-code"]:visible'
+)
+
+
+def is_valid_storage_state(storage_state: dict[str, Any] | None) -> bool:
+    """Return True when `storage_state` is an in-memory dict containing cookies."""
+    return isinstance(storage_state, dict) and bool(storage_state.get("cookies"))
+
+
+def extract_login_credentials(credentials: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Extract `(username, password)` from flat or nested secret dicts without logging."""
+    if not isinstance(credentials, dict):
+        return None
+    candidates: list[dict[str, Any]] = [credentials]
+    for key in ("login_password", "browser", "portal"):
+        nested = credentials.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for item in candidates:
+        user = str(item.get("email") or item.get("username") or item.get("account") or "").strip()
+        password = item.get("password")
+        if user and isinstance(password, str) and password:
+            return user, password
+    return None
+
+
+def notify_session_refreshed(
+    callback: Callable[[dict[str, Any]], None] | None,
+    storage_state: dict[str, Any] | None,
+) -> None:
+    """Invoke `on_session_refreshed` when a non-empty refreshed `storage_state` is present."""
+    if callback is not None and isinstance(storage_state, dict) and storage_state:
+        callback(storage_state)
 
 
 @dataclass(slots=True)

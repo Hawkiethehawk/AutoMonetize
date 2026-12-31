@@ -1,6 +1,6 @@
 """AST-based unidirectional layer dependency guard.
 
-Enforces the strict dependency hierarchy defined in docs/architecture-v2.md:
+Enforces the strict dependency hierarchy defined in docs/architecture.md:
   Layer 0: core
   Layer 1: storage
   Layer 2: auth, intake

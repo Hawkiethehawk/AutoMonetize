@@ -1,4 +1,4 @@
-"""Clean-room 12-table normalized SQLite schema for AuMo v2."""
+"""Clean-room 12-table normalized SQLite schema for AuMo."""
 
 from __future__ import annotations
 

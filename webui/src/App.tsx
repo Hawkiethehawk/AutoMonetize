@@ -1,156 +1,226 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, SystemHealth, getStoredToken, setStoredToken } from "./api";
+import {
+  BrandLogoIcon,
+  Drawer,
+  MoonIcon,
+  RefreshIcon,
+  StatusPill,
+  SunIcon,
+} from "./components/Ui";
 import AccountsPage from "./pages/AccountsPage";
 import TemplatesPage from "./pages/TemplatesPage";
-import MonetizationPage from "./pages/MonetizationPage";
 import AppsPage from "./pages/AppsPage";
 import SystemPage from "./pages/SystemPage";
 
-type PageKey = "accounts" | "templates" | "monety" | "apps" | "system";
+type PageKey = "accounts" | "templates" | "apps" | "system";
+type ThemeMode = "light" | "dark";
 
-const PRIMARY_NAV: { key: PageKey; label: string; icon: string }[] = [
-  { key: "accounts", label: "账号管理", icon: "🔑" },
-  { key: "templates", label: "最小粒度模板中心", icon: "🧩" },
-  { key: "monety", label: "变现监控", icon: "📊" },
+const PRIMARY_NAV: { key: PageKey; label: string }[] = [
+  { key: "accounts", label: "账号管理" },
+  { key: "templates", label: "模板管理中心" },
 ];
 
-const SECONDARY_NAV: { key: PageKey; label: string; icon: string }[] = [
-  { key: "apps", label: "应用资产台账", icon: "📦" },
-  { key: "system", label: "系统与审计日志", icon: "🛡" },
+const SECONDARY_NAV: { key: PageKey; label: string }[] = [
+  { key: "apps", label: "应用资产台账" },
+  { key: "system", label: "系统与审计" },
 ];
 
-const PAGE_TITLES: Record<PageKey, string> = {
-  accounts: "账号管理与多主体映射",
-  templates: "5 层最小粒度模板中心",
-  monety: "变现监控与变更归因",
-  apps: "应用资产台账（只读 + 下架标记）",
-  system: "系统状态与脱敏审计日志",
+const PAGE_META: Record<Exclude<PageKey, "accounts">, { title: string; subtitle: string }> = {
+  templates: {
+    title: "模板管理中心",
+    subtitle: "L1 账号组 · L2 广告位 · L3 Tools 场景 · L4 广告源（含 TopOn 专属流量分组）· 组合蓝图",
+  },
+  apps: {
+    title: "应用资产台账",
+    subtitle: "只读查看 L1/L2/L3 资产与一键复制 ID · 支持标记 Google Play 下架",
+  },
+  system: {
+    title: "系统状态与脱敏审计日志",
+    subtitle: "运行健康度 · 策略摘要 · 全操作脱敏追溯",
+  },
 };
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem("aumo_theme");
+    if (saved === "dark" || saved === "light") return saved;
+    if (window.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
+  } catch {
+    // Ignore storage errors in restricted frames.
+  }
+  return "light";
+}
 
 export default function App() {
   const [page, setPage] = useState<PageKey>("accounts");
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [tokenInput, setTokenInput] = useState<string>(getStoredToken());
-  const [showTokenPrompt, setShowTokenPrompt] = useState(false);
+  const [showTokenDrawer, setShowTokenDrawer] = useState(false);
 
-  const loadHealth = async () => {
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("aumo_theme", theme);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [theme]);
+
+  const loadHealth = useCallback(async () => {
     try {
       const h = await api.health();
       setHealth(h);
       if (h.auth_required && !getStoredToken()) {
-        setShowTokenPrompt(true);
+        setShowTokenDrawer(true);
       }
     } catch {
       setHealth(null);
     }
-  };
+  }, []);
 
   useEffect(() => {
     void loadHealth();
-  }, []);
+  }, [loadHealth]);
 
   const saveToken = () => {
     setStoredToken(tokenInput);
-    setShowTokenPrompt(false);
+    setShowTokenDrawer(false);
     void loadHealth();
   };
 
+  const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">A2</div>
-          <div>
-            <div className="brand-title">AuMo v2</div>
-            <div className="brand-sub">3+2 极简控制台</div>
-          </div>
-        </div>
-
-        <div className="nav-section-label">核心控制台</div>
-        {PRIMARY_NAV.map((item) => (
+    <div className="shell-col">
+      <header className="global-header">
+        <div className="global-header-left">
           <button
-            key={item.key}
-            className={`nav-btn ${page === item.key ? "active" : ""}`}
-            onClick={() => setPage(item.key)}
+            className="header-brand"
+            onClick={() => setPage("accounts")}
             type="button"
+            aria-label="AutoMonetize 首页"
           >
-            <span>{item.icon}</span>
-            <span>{item.label}</span>
+            <span className="brand-mark">
+              <BrandLogoIcon size={18} />
+            </span>
+            <span className="brand-title">AutoMonetize</span>
           </button>
-        ))}
 
-        <div className="sidebar-footer">
-          <div className="nav-section-label">辅助视图</div>
-          {SECONDARY_NAV.map((item) => (
-            <button
-              key={item.key}
-              className={`nav-btn ${page === item.key ? "active" : ""}`}
-              onClick={() => setPage(item.key)}
-              type="button"
-            >
-              <span>{item.icon}</span>
-              <span>{item.label}</span>
-            </button>
-          ))}
+          <nav className="top-nav" aria-label="主导航">
+            {PRIMARY_NAV.map((item) => (
+              <button
+                key={item.key}
+                className={`top-nav-btn ${page === item.key ? "active" : ""}`}
+                onClick={() => setPage(item.key)}
+                type="button"
+              >
+                {item.label}
+              </button>
+            ))}
+            <span className="top-nav-divider" aria-hidden="true" />
+            {SECONDARY_NAV.map((item) => (
+              <button
+                key={item.key}
+                className={`top-nav-btn ${page === item.key ? "active" : ""}`}
+                onClick={() => setPage(item.key)}
+                type="button"
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
         </div>
-      </aside>
 
-      <div className="main-area">
-        <header className="topbar">
-          <h1>{PAGE_TITLES[page]}</h1>
-          <div className="topbar-meta">
-            {health ? (
-              <>
-                <span className="badge badge-ok">
-                  v{health.version} · {health.table_count} 表就绪
-                </span>
-                <span className={`badge ${health.write_enabled ? "badge-warn" : "badge-info"}`}>
-                  {health.write_enabled ? "外部写入已开" : "只读保护"}
-                </span>
-                {health.auth_required && (
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => setShowTokenPrompt((v) => !v)}
-                    type="button"
-                  >
-                    访问令牌
-                  </button>
-                )}
-              </>
-            ) : (
-              <span className="badge badge-err">API 未连接</span>
-            )}
-          </div>
-        </header>
-
-        <main className="content">
-          {showTokenPrompt && (
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title">共享服务访问令牌</h2>
-              </div>
-              <div className="row-actions">
-                <input
-                  type="password"
-                  placeholder="输入 Bearer Token（仅存当前会话）"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  style={{ minWidth: 280 }}
-                />
-                <button className="btn btn-primary" onClick={saveToken} type="button">
-                  保存
+        <div className="top-meta">
+          {health ? (
+            <>
+              <StatusPill tone={health.write_enabled ? "warn" : "active"} dot>
+                {health.write_enabled ? "外部写入已开" : "只读保护"}
+              </StatusPill>
+              <StatusPill tone="ok" dot>
+                服务在线
+              </StatusPill>
+              {health.auth_required && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setShowTokenDrawer(true)}
+                  type="button"
+                >
+                  访问令牌
                 </button>
-              </div>
-            </div>
+              )}
+            </>
+          ) : (
+            <StatusPill tone="err" dot>
+              API 未连接
+            </StatusPill>
           )}
 
-          {page === "accounts" && <AccountsPage />}
-          {page === "templates" && <TemplatesPage />}
-          {page === "monety" && <MonetizationPage />}
-          {page === "apps" && <AppsPage />}
-          {page === "system" && <SystemPage health={health} />}
-        </main>
-      </div>
+          <button
+            className="icon-btn"
+            onClick={() => void loadHealth()}
+            title="刷新健康状态"
+            aria-label="刷新健康状态"
+            type="button"
+          >
+            <RefreshIcon size={16} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={toggleTheme}
+            title={theme === "light" ? "切换深色模式" : "切换浅色模式"}
+            aria-label={theme === "light" ? "切换深色模式" : "切换浅色模式"}
+            type="button"
+          >
+            {theme === "light" ? <MoonIcon size={16} /> : <SunIcon size={16} />}
+          </button>
+        </div>
+      </header>
+
+      <main className="shell-body">
+        {page === "accounts" ? (
+          <AccountsPage onOpenL1Profiles={() => setPage("templates")} />
+        ) : (
+          <div className="content">
+            <div className="page-head">
+              <h1>{PAGE_META[page].title}</h1>
+              <div className="page-head-sub">{PAGE_META[page].subtitle}</div>
+            </div>
+            {page === "templates" && <TemplatesPage />}
+            {page === "apps" && <AppsPage />}
+            {page === "system" && <SystemPage health={health} />}
+          </div>
+        )}
+      </main>
+
+      <Drawer
+        open={showTokenDrawer}
+        title="共享服务访问令牌"
+        subtitle="令牌仅保存于当前浏览器会话，不会写入持久化存储。"
+        onClose={() => setShowTokenDrawer(false)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setShowTokenDrawer(false)} type="button">
+              取消
+            </button>
+            <button className="btn btn-primary" onClick={saveToken} type="button">
+              保存并重试
+            </button>
+          </>
+        }
+      >
+        <div className="field">
+          <label>Bearer Token</label>
+          <input
+            type="password"
+            placeholder="输入访问令牌"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+          />
+        </div>
+      </Drawer>
     </div>
   );
 }

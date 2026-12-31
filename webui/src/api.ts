@@ -11,6 +11,8 @@ export interface AccountItem {
   role: string;
   label: string;
   external_account_id: string;
+  account_identifier?: string;
+  account_identifier_kind?: "publisher_id" | "email" | "";
   auth_mode: string;
   status: string;
   revision: number;
@@ -77,76 +79,6 @@ export interface DiffEntry {
   op: string;
   old: unknown;
   new: unknown;
-}
-
-export interface MonitorProfile {
-  slug: string;
-  app_id: string | null;
-  app_name: string | null;
-  package_name: string | null;
-  internal_code: string | null;
-  product_id: string | null;
-  mediation: string | null;
-  account_label: string | null;
-  max_account_label: string | null;
-  currency: string | null;
-  timezone: string | null;
-  main_regions: string[];
-  tail_regions: string[];
-  focus_regions: string[];
-  readiness_status: string | null;
-  readiness_note: string | null;
-  device_report_enabled: boolean;
-  updated_at: string | null;
-}
-
-export interface ChangeBatch {
-  batch_id: number;
-  batch_key: string;
-  change_date_utc: string;
-  app_name: string;
-  package_name: string;
-  internal_code: string;
-  category: string;
-  channel: string;
-  title: string;
-  reason: string;
-  item_count: number;
-  status: string;
-  verified: boolean;
-}
-
-export interface ChangeItem {
-  item_id: number;
-  scope_level: string;
-  placement_name: string;
-  network_firm_id: number | null;
-  network_name: string;
-  ad_source_name: string;
-  action_type: string;
-  field_name: string;
-  old_value: unknown;
-  new_value: unknown;
-  note: string;
-}
-
-export interface MonetyOverview {
-  output_mode: string;
-  default_adx_scope: string;
-  monitor_count: number;
-  monitors_dir_exists: boolean;
-  by_mediation: Record<string, number>;
-  by_readiness: Record<string, number>;
-  ledger: {
-    db_exists: boolean;
-    batch_count: number;
-    item_count: number;
-    distinct_apps: number;
-    latest_change_date_utc: string;
-    categories: Record<string, number>;
-    channels: Record<string, number>;
-  };
-  recent_batches: ChangeBatch[];
 }
 
 export interface AppRecord {
@@ -263,12 +195,14 @@ export const api = {
       platform ? `/api/accounts?platform=${encodeURIComponent(platform)}` : "/api/accounts",
     ),
   upsertAccount: (body: {
+    account_id?: number;
     platform: string;
     label: string;
     role: string;
     external_account_id: string;
     auth_mode: string;
     status: string;
+    metadata?: Record<string, unknown>;
   }) =>
     request<{ account: AccountItem }>("/api/accounts", {
       method: "POST",
@@ -282,6 +216,16 @@ export const api = {
         body: JSON.stringify({ secret_kind: secretKind, payload }),
       },
     ),
+  revealSecret: (accountId: number, secretKind: string) =>
+    request<{
+      account_id: number;
+      secret_kind: string;
+      exists: boolean;
+      payload: Record<string, unknown>;
+    }>(`/api/accounts/${accountId}/secret/reveal`, {
+      method: "POST",
+      body: JSON.stringify({ secret_kind: secretKind }),
+    }),
   deleteAccount: (accountId: number) =>
     request<{ deleted: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
   toolsSession: () => request<ToolsSessionStatus>("/api/accounts/tools-session"),
@@ -317,6 +261,8 @@ export const api = {
     platform: string;
     version: number;
     spec: Record<string, unknown>;
+    original_atom_key?: string;
+    original_version?: number;
   }) =>
     request<{ atom: TemplateAtom }>("/api/templates/atoms", {
       method: "POST",
@@ -345,35 +291,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  deleteBundle: (bundleKey: string, version: number) =>
+    request<{ deleted: boolean }>(
+      `/api/templates/bundles/${encodeURIComponent(bundleKey)}/${version}`,
+      { method: "DELETE" },
+    ),
   composeBundle: (bundleKey: string, version?: number) =>
     request<{ resolved: Record<string, unknown> }>(
       version
         ? `/api/templates/bundles/${encodeURIComponent(bundleKey)}/compose?version=${version}`
         : `/api/templates/bundles/${encodeURIComponent(bundleKey)}/compose`,
       { method: "POST" },
-    ),
-
-  monetyOverview: (outputMode: "internal" | "public_redacted") =>
-    request<MonetyOverview>(`/api/monety/overview?output_mode=${outputMode}`),
-  monetyMonitors: (outputMode: "internal" | "public_redacted", mediation = "") =>
-    request<{ count: number; monitors: MonitorProfile[] }>(
-      `/api/monety/monitors?output_mode=${outputMode}${
-        mediation ? `&mediation=${encodeURIComponent(mediation)}` : ""
-      }`,
-    ),
-  monetyChanges: (outputMode: "internal" | "public_redacted", app = "", limit = 50) =>
-    request<{ count: number; batches: ChangeBatch[] }>(
-      `/api/monety/changes?output_mode=${outputMode}&limit=${limit}${
-        app ? `&app=${encodeURIComponent(app)}` : ""
-      }`,
-    ),
-  monetyChangeItems: (
-    batchId: number,
-    outputMode: "internal" | "public_redacted",
-    adxScope = "include_all",
-  ) =>
-    request<{ batch_id: number; count: number; items: ChangeItem[] }>(
-      `/api/monety/changes/${batchId}/items?output_mode=${outputMode}&adx_scope=${adxScope}`,
     ),
 
   listApps: (includeDelisted = true) =>
@@ -389,4 +317,18 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ is_delisted: isDelisted }),
     }),
+  updateAppCategory: (pkg: string, category: string) =>
+    request<{ app: AppRecord }>(`/api/apps/${encodeURIComponent(pkg)}/category`, {
+      method: "PATCH",
+      body: JSON.stringify({ category }),
+    }),
+  checkGpStatus: () =>
+    request<{
+      checked: number;
+      live: number;
+      delisted: number;
+      needs_review: string[];
+      updated_delisted: string[];
+      updated_relisted: string[];
+    }>("/api/apps/check-gp-status", { method: "POST" }),
 };

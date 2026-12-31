@@ -3,7 +3,7 @@
 Reads legacy SQLite (`?mode=ro` URI), optional portal CliXML directory, and
 optional AdMob OAuth key directory strictly READ-ONLY. Decrypts Windows DPAPI
 and PowerShell CliXML strictly in-memory via an injectable `LegacyDecryptor`
-protocol, and re-encrypts secrets into AuMo v2's AES-256-GCM 12-table database.
+protocol, and re-encrypts secrets into AuMo's AES-256-GCM 12-table database.
 
 Zero personal paths are hardcoded; callers pass paths explicitly.
 Zero plaintext secrets are ever written to disk or emitted in reports.
@@ -167,7 +167,7 @@ def _count_rows(conn: sqlite3.Connection, table: str) -> int:
 
 
 class LegacyMigrator:
-    """Strictly read-only offline migrator into AuMo v2's 12-table database."""
+    """Strictly read-only offline migrator into AuMo's 12-table database."""
 
     def __init__(
         self,

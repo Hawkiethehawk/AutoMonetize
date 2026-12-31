@@ -1,4 +1,4 @@
-# AuMo v2 External Business Configuration (Sanitized Example)
+# AuMo External Business Configuration (Sanitized Example)
 # Copy config.example/ to config/ and customize for your team.
 
 instance_name: "aumo-example"
@@ -46,20 +46,20 @@ rate_limits:
     requests_per_minute: 20
     min_interval_seconds: 2.1
   max:
-    requests_per_minute: 30
-    min_interval_seconds: 0.8
+    requests_per_minute: 180
+    min_interval_seconds: 0.3
   bigo:
     requests_per_minute: 50
-    min_interval_seconds: 1.1
+    min_interval_seconds: 1.15
   dt_exchange:
     requests_per_minute: 15
     min_interval_seconds: 2.0
   admob:
-    requests_per_minute: 30
-    min_interval_seconds: 0.5
+    requests_per_minute: 120
+    min_interval_seconds: 0.3
   default:
-    requests_per_minute: 30
-    min_interval_seconds: 0.5
+    requests_per_minute: 120
+    min_interval_seconds: 0.3
 
 # Platform policy toggles
 platform_policies:

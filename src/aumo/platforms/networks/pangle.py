@@ -29,7 +29,11 @@ from aumo.platforms.base import (
     PlatformCapabilities,
     enforce_no_sub_dime_waterfall_floor,
 )
-from aumo.platforms.browser_runtime import BrowserDriver, PlaywrightBrowserDriver
+from aumo.platforms.browser_runtime import (
+    BrowserDriver,
+    PlaywrightBrowserDriver,
+    notify_session_refreshed,
+)
 
 PANGLE_API_BASE = "https://open-api.pangleglobal.com"
 _FORMAT_TO_PANGLE_SLOT: dict[AdFormat, int] = {
@@ -93,49 +97,11 @@ class PangleAdapter(BaseNetworkAdapter):
         raw = self.ctx.credentials.get("browser_session")
         return raw if isinstance(raw, dict) else None
 
-    async def create_app(self, req: AppCreateRequest) -> AppReceipt:
-        """L1 app creation is permanently locked to Browser for sub-account visibility."""
-        self._require_write("create_app")
-        res = await self._browser.run_action(
-            platform="pangle",
-            action="create_app",
-            params={
-                "app_name": req.app_name,
-                "download_url": req.store_url,
-                "app_category_code": req.category,
-                "status": 2,
-                "coppa_value": 1 if req.coppa else 0,
-            },
-            storage_state=self._browser_storage_state(),
-            credentials=self.ctx.credentials.get("browser"),
-        )
-        if res.error_code == "captcha_required":
-            raise ExternalBlockerError(
-                ExternalBlockerKind.PANGLE_CAPTCHA,
-                "Pangle captcha/slider challenge required on login",
-                platform="pangle",
-                account_id=self.ctx.account_id,
-            )
-        if str(res.data.get("code")) == "50007" or res.error_code == "50007":
-            raise UncertainStateError("Pangle returned 50007 (async check); reconcile only, never replay")
-        if not res.ok:
-            if res.error_code in ("browser_handler_not_bound", "session_expired"):
-                raise ExternalBlockerError(
-                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
-                    res.error_message or "Pangle L1 requires manual browser login/app creation",
-                    platform="pangle",
-                    account_id=self.ctx.account_id,
-                )
-            raise ValidationBlockedError(res.error_message or "Pangle browser create_app failed")
-        return AppReceipt(
-            platform="pangle",
-            package_name=req.package_name,
-            external_app_id=str(res.data.get("site_id") or res.data.get("app_id") or ""),
-            status="active",
-        )
+    def _browser_credentials(self) -> dict[str, Any] | None:
+        raw = self.ctx.credentials.get("login_password") or self.ctx.credentials.get("browser")
+        return raw if isinstance(raw, dict) else None
 
-    async def create_placement(self, req: PlacementCreateRequest) -> PlacementReceipt:
-        self._require_write("create_placement")
+    def _build_slot_params(self, req: PlacementCreateRequest) -> dict[str, Any]:
         slot_type = _FORMAT_TO_PANGLE_SLOT.get(req.ad_format)
         if slot_type is None:
             raise ValidationBlockedError(f"Unsupported Pangle format: {req.ad_format.value}")
@@ -178,6 +144,53 @@ class PangleAdapter(BaseNetworkAdapter):
         if bidding_type == 0 and req.floor_usd is not None:
             params["cpm"] = req.floor_usd
             params["currency"] = "usd"
+        return params
+
+    async def create_app(self, req: AppCreateRequest) -> AppReceipt:
+        """L1 app creation is permanently locked to Browser for sub-account visibility."""
+        self._require_write("create_app")
+        res = await self._browser.run_action(
+            platform="pangle",
+            action="create_app",
+            params={
+                "app_name": req.app_name,
+                "download_url": req.store_url,
+                "app_category_code": req.category,
+                "status": 2,
+                "coppa_value": 1 if req.coppa else 0,
+            },
+            storage_state=self._browser_storage_state(),
+            credentials=self._browser_credentials(),
+        )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
+        if res.error_code == "captcha_required":
+            raise ExternalBlockerError(
+                ExternalBlockerKind.PANGLE_CAPTCHA,
+                "Pangle captcha/slider challenge required on login",
+                platform="pangle",
+                account_id=self.ctx.account_id,
+            )
+        if str(res.data.get("code")) == "50007" or res.error_code == "50007":
+            raise UncertainStateError("Pangle returned 50007 (async check); reconcile only, never replay")
+        if not res.ok:
+            if res.error_code in ("browser_handler_not_bound", "session_expired"):
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                    res.error_message or "Pangle L1 requires manual browser login/app creation",
+                    platform="pangle",
+                    account_id=self.ctx.account_id,
+                )
+            raise ValidationBlockedError(res.error_message or "Pangle browser create_app failed")
+        return AppReceipt(
+            platform="pangle",
+            package_name=req.package_name,
+            external_app_id=str(res.data.get("site_id") or res.data.get("app_id") or ""),
+            status="active",
+        )
+
+    async def create_placement(self, req: PlacementCreateRequest) -> PlacementReceipt:
+        self._require_write("create_placement")
+        params = self._build_slot_params(req)
 
         if self.l2_mode == "api":
             await self._pace()
@@ -210,8 +223,9 @@ class PangleAdapter(BaseNetworkAdapter):
             action="create_placement",
             params=params,
             storage_state=self._browser_storage_state(),
-            credentials=self.ctx.credentials.get("browser"),
+            credentials=self._browser_credentials(),
         )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
         if res.error_code == "captcha_required":
             raise ExternalBlockerError(
                 ExternalBlockerKind.PANGLE_CAPTCHA,
@@ -235,4 +249,111 @@ class PangleAdapter(BaseNetworkAdapter):
             external_id=str(res.data.get("ad_slot_id") or res.data.get("code_id") or ""),
             name=req.name,
             ad_format=req.ad_format,
+            reused=bool(res.data.get("reused", False)),
         )
+
+    async def create_placements_batch(self, reqs: list[PlacementCreateRequest]) -> list[PlacementReceipt]:
+        """Create multiple Pangle slots in ONE Playwright `APIRequestContext` + `csrf_token`."""
+        if not reqs:
+            return []
+        self._require_write("create_placement")
+        items = [self._build_slot_params(req) for req in reqs]
+        req_by_name = {req.name: req for req in reqs}
+
+        if self.l2_mode == "api":
+            created_receipts: list[PlacementReceipt] = []
+            created_summary: list[dict[str, Any]] = []
+            for idx, req in enumerate(reqs):
+                try:
+                    rcpt = await self.create_placement(req)
+                except (UncertainStateError, ExternalBlockerError, ValidationBlockedError) as exc:
+                    exc.details["created"] = created_summary
+                    exc.details["failed_index"] = idx
+                    exc.details["failed_name"] = req.name
+                    raise
+                created_receipts.append(rcpt)
+                created_summary.append(
+                    {
+                        "name": rcpt.name,
+                        "external_id": rcpt.external_id,
+                        "ad_format": rcpt.ad_format.value,
+                        "reused": rcpt.reused,
+                    }
+                )
+            return created_receipts
+
+        res = await self._browser.run_action(
+            platform="pangle",
+            action="create_placements_batch",
+            params={"items": items},
+            storage_state=self._browser_storage_state(),
+            credentials=self._browser_credentials(),
+        )
+        notify_session_refreshed(self.ctx.on_session_refreshed, res.storage_state)
+
+        raw_created = res.data.get("created") or res.data.get("results") or []
+        created_summary = []
+        if isinstance(raw_created, list):
+            for idx, row in enumerate(raw_created):
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("name") or row.get("ad_slot_name") or (reqs[idx].name if idx < len(reqs) else ""))
+                matched_req = req_by_name.get(name) or (reqs[idx] if idx < len(reqs) else None)
+                created_summary.append(
+                    {
+                        "name": name,
+                        "external_id": str(row.get("ad_slot_id") or row.get("external_id") or row.get("code_id") or ""),
+                        "ad_format": matched_req.ad_format.value if matched_req is not None else "",
+                        "reused": bool(row.get("reused", False)),
+                    }
+                )
+
+        if not res.ok:
+            err_details: dict[str, Any] = {
+                "created": created_summary,
+                "failed_index": res.data.get("failed_index", len(created_summary)),
+                "failed_name": str(
+                    res.data.get("failed_name")
+                    or (reqs[len(created_summary)].name if len(created_summary) < len(reqs) else "")
+                ),
+            }
+            if res.error_code == "captcha_required":
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.PANGLE_CAPTCHA,
+                    res.error_message or "Pangle captcha required during batch placement create",
+                    platform="pangle",
+                    account_id=self.ctx.account_id,
+                    details=err_details,
+                )
+            if str(res.data.get("code")) == "50007" or res.error_code == "50007":
+                raise UncertainStateError(
+                    "Pangle returned 50007 during batch placement create; reconcile only",
+                    details=err_details,
+                )
+            if res.error_code in ("browser_handler_not_bound", "session_expired"):
+                raise ExternalBlockerError(
+                    ExternalBlockerKind.BROWSER_MANUAL_REQUIRED,
+                    res.error_message or "Pangle L2 batch requires manual browser login/placement creation",
+                    platform="pangle",
+                    account_id=self.ctx.account_id,
+                    details=err_details,
+                )
+            raise ValidationBlockedError(
+                res.error_message or "Pangle browser create_placements_batch failed",
+                details=err_details,
+            )
+
+        receipts: list[PlacementReceipt] = []
+        raw_results = res.data.get("results") or []
+        for idx, req in enumerate(reqs):
+            row = raw_results[idx] if isinstance(raw_results, list) and idx < len(raw_results) and isinstance(raw_results[idx], dict) else {}
+            receipts.append(
+                PlacementReceipt(
+                    platform="pangle",
+                    external_id=str(row.get("ad_slot_id") or row.get("external_id") or row.get("code_id") or ""),
+                    name=req.name,
+                    ad_format=req.ad_format,
+                    reused=bool(row.get("reused", False)),
+                )
+            )
+        return receipts

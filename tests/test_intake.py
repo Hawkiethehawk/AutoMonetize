@@ -16,6 +16,7 @@ def test_feishu_client_has_no_write_methods() -> None:
 def test_classify_category_and_normalize_record() -> None:
     assert classify_category("STD-H5-game-999-gp") == "regular_game"
     assert classify_category("RWD-unity-wz-game-999-gp") == "reward_game"
+    assert classify_category("WZB-200", "") == "reward_game"
     assert classify_category("STD-PDF-999-gp") == "utility"
 
     rec = normalize_demand_record(
@@ -36,6 +37,24 @@ def test_classify_category_and_normalize_record() -> None:
     assert rec.market_platforms == ["applovin", "mintegral", "bigo"]
     assert rec.mediation_platforms == ["max"]
     assert rec.max_account_hint == "team-a-max"
+
+    rec_real_cols = normalize_demand_record(
+        "rec_2",
+        {
+            "内部编号": "WZB-200",
+            "产品ID": "99002",
+            "产品名称": "Sample Coin",
+            "商店链接（下方商店链接禁止随意打开！）": "https://play.google.com/store/apps/details?id=com.example.coin",
+            "项目组": ["iaa游戏（B）"],
+            "广告配置备注": ["常规游戏"],
+            "投放平台": ["mtg"],
+            "变现备注": "Topon聚合，先不配置Applovin",
+        },
+    )
+    assert rec_real_cols.package_name == "com.example.coin"
+    assert rec_real_cols.category == "reward_game"
+    assert rec_real_cols.market_platforms == ["mintegral"]
+    assert rec_real_cols.mediation_platforms == ["topon"]
 
 
 def test_google_play_parser_rejects_privacy_url_as_website() -> None:

@@ -143,7 +143,7 @@ class CrossProcessCoordinator:
 
 
 class CrossProcessRateLimiter:
-    """SQLite-backed async rate limiter enforcing spacing across multiple OS processes."""
+    """SQLite-backed async rate limiter enforcing per-platform spacing across OS processes."""
 
     def __init__(
         self,
@@ -151,19 +151,35 @@ class CrossProcessRateLimiter:
         *,
         requests_per_minute: int = 30,
         min_interval_seconds: float = 0.5,
+        per_platform_limits: dict[str, tuple[int, float]] | None = None,
     ) -> None:
         self.lease_db_path = Path(lease_db_path)
-        self._spacing = max(
-            max(0.0, min_interval_seconds),
-            60.0 / max(1, requests_per_minute),
-        )
+        self._default_spacing = self._compute_spacing(requests_per_minute, min_interval_seconds)
+        self._spacing = self._default_spacing
+        self._platform_spacings: dict[str, float] = {
+            plat.strip().lower(): self._compute_spacing(rpm, min_int)
+            for plat, (rpm, min_int) in (per_platform_limits or {}).items()
+            if plat.strip()
+        }
         conn = _open_sidecar(self.lease_db_path)
         try:
             conn.executescript(_LEASE_SCHEMA_SQL)
         finally:
             conn.close()
 
+    @staticmethod
+    def _compute_spacing(requests_per_minute: int, min_interval_seconds: float) -> float:
+        return max(
+            max(0.0, min_interval_seconds),
+            60.0 / max(1, requests_per_minute),
+        )
+
+    def _spacing_for(self, key: str) -> float:
+        prefix = key.split(":", 1)[0].strip().lower()
+        return self._platform_spacings.get(prefix, self._default_spacing)
+
     async def acquire(self, key: str) -> None:
+        spacing = self._spacing_for(key)
         with _sidecar_tx(self.lease_db_path) as conn:
             now = time.time()
             row = conn.execute(
@@ -172,7 +188,7 @@ class CrossProcessRateLimiter:
             ).fetchone()
             existing = float(row["next_allowed_at"]) if row is not None else 0.0
             slot = max(now, existing)
-            new_next = slot + self._spacing
+            new_next = slot + spacing
             conn.execute(
                 """
                 INSERT INTO rate_windows (rate_key, next_allowed_at, updated_at)
