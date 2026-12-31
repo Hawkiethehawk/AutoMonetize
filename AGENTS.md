@@ -4,7 +4,7 @@
 
 ## 1. 架构概览
 
-- **纯 Python 3.12+ 单栈**：整合 FastAPI、Typer、Pydantic v2、httpx、cryptography、keyring 与 Playwright for Python；React/Vite 控制台预构建于 `src/aumo/api/static/`，运行时零 Node.js 依赖。
+- **纯 Python 3.12+ 单栈**：整合 FastAPI、Typer、Pydantic、httpx、cryptography、keyring 与 Playwright for Python；React/Vite 控制台预构建于 `src/aumo/api/static/`，运行时零 Node.js 依赖。
 - **七层单向依赖（AST 静态守护）**：`core -> storage -> auth/intake -> platforms/tools_engine -> templates/engine/monety -> cli/api`。严禁反向依赖，同层平台适配器之间严禁互相导入。
 - **数据层分离**：主库 `data/aumo.db` 保持 12 张规范化 SQLite 表；跨进程 TTL 租约与速率限制独立存放在 sidecar `data/runtime_leases.db`。
 - **并发执行模型**：**MAX 聚合默认严格按 6 步执行**（`1. MAX 应用 -> 2. MAX 广告单元 -> 3. Tools 参数 -> 4. 广告平台应用 -> 5. 广告平台广告位 -> 6. 绑定到 MAX 广告单元`）；TopOn/AdMob 及双聚合走确定性状态机 `L1 -> L2 -> (Tools || L3)` 真并行推进，均支持有界心跳切片（`--wait`）。

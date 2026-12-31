@@ -1,5 +1,21 @@
 # 变更记录
 
+## 2026-12-31 维护更新（WebUI 部署向导、中文脱敏 README 与版本字样清理）
+
+- 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-182904`。
+- 本次为非版本对象维护推送，不调整包版本号（`pyproject.toml`、`src/aumo/__init__.py`、`webui/package.json` 保持不变）。
+- **实际变更**：
+  - **WebUI 首次部署向导（Setup Wizard）**：后端新增 `GET /api/system/setup-status`、`POST /api/system/setup-config`（仅编辑非敏感项并原子写回 `config/aumo.yaml`，严禁改动 `write_policy`）与 `POST /api/system/import-example-templates`（幂等校验并导入 `config.example/templates/*.yaml`）；前端新增 `webui/src/pages/SetupPage.tsx` 并接入顶部导航「部署向导」（空账号或空账号组时首次访问自动引导），展示五步最小部署就绪状态、可编辑配置表单、多飞书需求表入口、本机 `lark-cli`/技能检测与常用 CLI 命令复制；重新构建静态产物至 `src/aumo/api/static/`。
+  - **中文脱敏 `README.md` 重写**：全量改为简体中文并完成脱敏，补充完整项目介绍、五分钟快速部署、首次部署五项最小配置清单、五页控制台说明、核心工作流与 CLI 速查、支持平台矩阵、多代理技能与容器模式说明。
+  - **清理残留 `v2` 表述**：将 `README.md`、`AGENTS.md`、`docs/architecture.md` 中的 `Pydantic v2` 统一调整为 `Pydantic`。
+  - **测试补强**：在 `tests/test_api_and_webui.py` 新增 `test_setup_status_save_config_and_import_examples`，覆盖首次未配置检测、非法参数拦截、原子配置保存（保持 `write_enabled=false`）、示例模板幂等导入及就绪状态切换。
+- **本次真实验证结果**：
+  - `npm run build`（`webui/`）：**构建通过**（`tsc --noEmit && vite build`，产出 `index-Dt5nU15N.js` / `index-nF72Ki0t.css`）
+  - `ruff check src tests`：**All checks passed!**
+  - `mypy src`（`strict = true`）：**Success: no issues found in 84 source files**
+  - `pytest`（全量分批）：**108 passed, 1 warning, 0 failed**（批次 1 `73 passed, 1 warning` + 批次 2 `35 passed`）
+  - 公开安全扫描（覆盖待提交 12 份文本文件，含本地 `config/forbidden_patterns.txt`）：**0 处真实命中**（仅命中 UI 占位示例 `pub-0000000000000000`）。
+
 ## 2026-12-31 维护更新（WebUI 重构、引擎提速、全链路自动化闭环与后台托管）
 
 - 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-181548`。

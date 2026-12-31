@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, SystemHealth, getStoredToken, setStoredToken } from "./api";
 import {
   BrandLogoIcon,
@@ -12,8 +12,9 @@ import AccountsPage from "./pages/AccountsPage";
 import TemplatesPage from "./pages/TemplatesPage";
 import AppsPage from "./pages/AppsPage";
 import SystemPage from "./pages/SystemPage";
+import SetupPage from "./pages/SetupPage";
 
-type PageKey = "accounts" | "templates" | "apps" | "system";
+type PageKey = "accounts" | "templates" | "apps" | "setup" | "system";
 type ThemeMode = "light" | "dark";
 
 const PRIMARY_NAV: { key: PageKey; label: string }[] = [
@@ -23,6 +24,7 @@ const PRIMARY_NAV: { key: PageKey; label: string }[] = [
 
 const SECONDARY_NAV: { key: PageKey; label: string }[] = [
   { key: "apps", label: "应用资产台账" },
+  { key: "setup", label: "部署向导" },
   { key: "system", label: "系统与审计" },
 ];
 
@@ -34,6 +36,10 @@ const PAGE_META: Record<Exclude<PageKey, "accounts">, { title: string; subtitle:
   apps: {
     title: "应用资产台账",
     subtitle: "只读查看 L1/L2/L3 资产与一键复制 ID · 支持标记 Google Play 下架",
+  },
+  setup: {
+    title: "首次部署向导",
+    subtitle: "五步最小部署检查 · 非敏感核心配置编辑 · 一键导入示例模板",
   },
   system: {
     title: "系统状态与脱敏审计日志",
@@ -58,6 +64,7 @@ export default function App() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [tokenInput, setTokenInput] = useState<string>(getStoredToken());
   const [showTokenDrawer, setShowTokenDrawer] = useState(false);
+  const autoRoutedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -74,6 +81,18 @@ export default function App() {
       setHealth(h);
       if (h.auth_required && !getStoredToken()) {
         setShowTokenDrawer(true);
+        return;
+      }
+      if (!autoRoutedRef.current) {
+        autoRoutedRef.current = true;
+        try {
+          const setup = await api.setupStatus();
+          if (setup.needs_initial_setup) {
+            setPage("setup");
+          }
+        } catch {
+          // Ignore setup probe failure during initial render.
+        }
       }
     } catch {
       setHealth(null);
@@ -190,6 +209,7 @@ export default function App() {
             </div>
             {page === "templates" && <TemplatesPage />}
             {page === "apps" && <AppsPage />}
+            {page === "setup" && <SetupPage onNavigate={setPage} />}
             {page === "system" && <SystemPage health={health} />}
           </div>
         )}

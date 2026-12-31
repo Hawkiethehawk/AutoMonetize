@@ -139,6 +139,80 @@ export interface AuditLogRow {
   created_at: string;
 }
 
+export interface DemandTableEntry {
+  app_token: string;
+  table_id: string;
+  view_id: string;
+}
+
+export interface SetupStep {
+  key: string;
+  index: number;
+  title: string;
+  required: boolean;
+  status: "ok" | "todo" | "optional";
+  summary: string;
+  detail: string;
+  target_page: "setup" | "accounts" | "templates";
+}
+
+export interface SetupEditableConfig {
+  instance_name: string;
+  default_regular_game_profile: string;
+  tools_api_base_url: string;
+  tools_config_base_url: string;
+  tools_verify_base_url: string;
+  feishu_base_url: string;
+  feishu_demand_tables: Record<string, DemandTableEntry>;
+  admob_allow_browser: boolean;
+  bigo_allow_api_app_create: boolean;
+  pangle_l2_mode: "browser" | "api";
+}
+
+export interface SetupStatus {
+  needs_initial_setup: boolean;
+  ready_for_production: boolean;
+  config_file_exists: boolean;
+  config_path: string;
+  env_file_exists: boolean;
+  key_backend: string;
+  master_key_configured: boolean;
+  write_enabled: boolean;
+  counts: {
+    accounts: number;
+    accounts_with_secrets: number;
+    profiles: number;
+    atoms: number;
+    bundles: number;
+    apps: number;
+  };
+  tools_engine: {
+    api_base_url: string;
+    config_base_url: string;
+    verify_base_url: string;
+    configured: boolean;
+    session_exists: boolean;
+  };
+  feishu: {
+    base_url: string;
+    demand_tables: Record<string, DemandTableEntry>;
+    table_count: number;
+    lark_cli_available: boolean;
+  };
+  skills: {
+    aumo_ops_installed: boolean;
+    aumo_monitor_installed: boolean;
+    found_paths: string[];
+  };
+  example_templates: {
+    filename: string;
+    atoms_count: number;
+    bundle_key: string;
+  }[];
+  editable_config: SetupEditableConfig;
+  steps: SetupStep[];
+}
+
 const TOKEN_KEY = "aumo_api_token";
 
 export function getStoredToken(): string {
@@ -187,6 +261,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<SystemHealth>("/api/system/health"),
   configSummary: () => request<ConfigSummary>("/api/system/config-summary"),
+  setupStatus: () => request<SetupStatus>("/api/system/setup-status"),
+  saveSetupConfig: (body: SetupEditableConfig) =>
+    request<{ saved: boolean; config_path: string }>("/api/system/setup-config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  importExampleTemplates: () =>
+    request<{
+      imported_atoms_count: number;
+      imported_atoms: string[];
+      imported_bundles_count: number;
+      imported_bundles: string[];
+      skipped_files: string[];
+    }>("/api/system/import-example-templates", {
+      method: "POST",
+    }),
   auditLogs: (limit = 50) =>
     request<{ count: number; logs: AuditLogRow[] }>(`/api/system/audit-logs?limit=${limit}`),
 

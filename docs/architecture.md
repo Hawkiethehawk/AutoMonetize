@@ -6,7 +6,7 @@
 
 AuMo is a clean-room refactor replacing the bloated legacy dual-repository setup with a single-stack Python 3.12+ modular automation engine suitable for internal company-wide deployment.
 
-- **Single runtime stack (D3b)**: Python 3.12+ (`FastAPI`, `Typer`, `Pydantic v2`, `httpx`, `cryptography`, `keyring`, `PyYAML`, `Playwright for Python`). Zero Node.js runtime requirement for end users.
+- **Single runtime stack (D3b)**: Python 3.12+ (`FastAPI`, `Typer`, `Pydantic`, `httpx`, `cryptography`, `keyring`, `PyYAML`, `Playwright for Python`). Zero Node.js runtime requirement for end users.
 - **Zero hardcoded business data (D1)**: Company domains, Feishu Bitable IDs, account aliases, product IDs, and templates live externally in `.env` and `config/`.
 - **Unified cross-platform secrets (D2)**: AES-256-GCM envelope encryption backed by OS Keyring (single-machine) or `AUMO_MASTER_KEY` (container/server), plus passphrase-encrypted export/import bundles. Built-in AdMob adapter replaces external repository bridging.
 - **Clean-room 12-table SQLite schema (D3)**: Normalized relational tables with no giant workflow JSON blobs and no dead legacy tables.

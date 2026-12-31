@@ -464,3 +464,95 @@ def test_optional_bearer_token_protection(tmp_path: Path) -> None:
     assert client.get("/api/accounts").status_code == 401
     assert client.get("/api/accounts", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/api/accounts", headers={"Authorization": "Bearer shared-server-token"}).status_code == 200
+
+
+def test_setup_status_save_config_and_import_examples(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    client = TestClient(app)
+
+    # Fresh DB should prompt initial setup
+    st = client.get("/api/system/setup-status")
+    assert st.status_code == 200
+    body = st.json()
+    assert body["needs_initial_setup"] is True
+    assert body["ready_for_production"] is False
+    assert len(body["steps"]) == 5
+    assert body["counts"]["accounts"] == 0
+    assert body["write_enabled"] is False
+    assert len(body["example_templates"]) >= 1
+
+    # Invalid pangle_l2_mode rejected
+    bad_cfg = client.post(
+        "/api/system/setup-config",
+        json={"instance_name": "demo", "pangle_l2_mode": "invalid"},
+    )
+    assert bad_cfg.status_code == 422
+
+    # Save non-sensitive config atomically (write_policy stays false!)
+    save_res = client.post(
+        "/api/system/setup-config",
+        json={
+            "instance_name": "team-demo",
+            "default_regular_game_profile": "regular-game-default",
+            "tools_api_base_url": "https://tools-api.example.com",
+            "tools_config_base_url": "https://tools-cfg.example.com",
+            "tools_verify_base_url": "",
+            "feishu_base_url": "https://open.feishu.cn",
+            "feishu_demand_tables": {
+                "game": {
+                    "app_token": "bascnExample",
+                    "table_id": "tblExample",
+                    "view_id": "vewExample",
+                }
+            },
+            "admob_allow_browser": False,
+            "bigo_allow_api_app_create": False,
+            "pangle_l2_mode": "browser",
+        },
+    )
+    assert save_res.status_code == 200
+    assert save_res.json()["saved"] is True
+
+    st_after = client.get("/api/system/setup-status").json()
+    assert st_after["write_enabled"] is False
+    assert st_after["editable_config"]["instance_name"] == "team-demo"
+    assert st_after["tools_engine"]["configured"] is True
+    assert st_after["feishu"]["table_count"] == 1
+    assert st_after["editable_config"]["feishu_demand_tables"]["game"]["table_id"] == "tblExample"
+
+    # Idempotently import sanitized example templates
+    imp1 = client.post("/api/system/import-example-templates")
+    assert imp1.status_code == 200
+    imp1_body = imp1.json()
+    assert imp1_body["imported_atoms_count"] >= 3
+    assert imp1_body["imported_bundles_count"] >= 1
+    assert "max-v5-regular-game@1" in imp1_body["imported_bundles"]
+
+    # Re-import is idempotent
+    imp2 = client.post("/api/system/import-example-templates")
+    assert imp2.status_code == 200
+    assert imp2.json()["imported_atoms_count"] == imp1_body["imported_atoms_count"]
+    assert client.get("/api/templates/bundles").json()["count"] == imp1_body["imported_bundles_count"]
+
+    # Once account+secret and profile exist, initial setup & production readiness flip true
+    acc_id = client.post(
+        "/api/accounts",
+        json={"platform": "max", "label": "main", "auth_mode": "api"},
+    ).json()["account"]["id"]
+    client.put(
+        f"/api/accounts/{acc_id}/secret",
+        json={"secret_kind": "api_key", "payload": {"api_key": "dummy-secret-val"}},
+    )
+    client.post(
+        "/api/profiles",
+        json={
+            "slug": "regular-game-default",
+            "display_name": "Default",
+            "category": "regular_game",
+            "default_mediation": "max",
+            "bindings": {"max": acc_id},
+        },
+    )
+    final_st = client.get("/api/system/setup-status").json()
+    assert final_st["needs_initial_setup"] is False
+    assert final_st["ready_for_production"] is True
