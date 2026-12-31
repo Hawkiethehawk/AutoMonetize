@@ -1,0 +1,71 @@
+# AuMo v2 External Business Configuration (Sanitized Example)
+# Copy config.example/ to config/ and customize for your team.
+
+instance_name: "aumo-example"
+default_regular_game_profile: "regular-game-alpha"
+
+# Global write policy (env AUMO_WRITE_ENABLED overrides this)
+write_policy:
+  enabled: false
+  require_diff_for_modify: true
+  ban_sub_dime_waterfall_floor: true
+  force_new_source_enabled: true
+
+# Optional read-only Feishu Bitable demand tables (STRICTLY READ-ONLY)
+feishu:
+  base_url: "https://example.feishu.cn"
+  app_id_env: "FEISHU_APP_ID"
+  app_secret_env: "FEISHU_APP_SECRET"
+  demand_tables:
+    game:
+      app_token: "<YOUR_BASE_TOKEN>"
+      table_id: "<YOUR_GAME_TABLE_ID>"
+      view_id: "<YOUR_VIEW_ID>"
+    utility:
+      app_token: "<YOUR_BASE_TOKEN>"
+      table_id: "<YOUR_UTILITY_TABLE_ID>"
+      view_id: "<YOUR_VIEW_ID>"
+
+# External Tools Engine integration (zero hardcoded company domains in source code)
+tools_engine:
+  api_base_url: "https://tools.example.internal"
+  config_base_url: "https://tools-sea.example.internal"
+  verify_base_url: "https://verify.example.internal"
+  exempt_organic_splash_product_ids: []
+  session_file: "./data/tools-engine-session.enc"
+
+# Optional path to existing monety analytics SQLite DB and monitors directory
+monety:
+  analytics_db_path: "./data/monety/analytics.db"
+  monitors_dir: ""
+  default_adx_scope: "exclude_adx"   # exclude_adx | adx_only | include_all
+
+# Per-platform rate limit overrides (requests per minute, min interval seconds)
+rate_limits:
+  topon:
+    requests_per_minute: 20
+    min_interval_seconds: 2.1
+  max:
+    requests_per_minute: 30
+    min_interval_seconds: 0.8
+  bigo:
+    requests_per_minute: 50
+    min_interval_seconds: 1.1
+  dt_exchange:
+    requests_per_minute: 15
+    min_interval_seconds: 2.0
+  admob:
+    requests_per_minute: 30
+    min_interval_seconds: 0.5
+  default:
+    requests_per_minute: 30
+    min_interval_seconds: 0.5
+
+# Platform policy toggles
+platform_policies:
+  admob_allow_browser: false
+  bigo_allow_api_app_create: false
+  pangle_l2_mode: "browser"   # updated after Phase 0 live visibility test ("api" or "browser")
+  disabled_platforms:
+    - "meta"
+    - "moloco"

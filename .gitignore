@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local runtime & secrets (never commit)
+.env
+.env.*
+!.env.example
+config/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.dpapi
+*.clixml
+
+# Frontend dev
+webui/node_modules/
+webui/dist/
+
+# Logs & scratch
+logs/
+tmp/
+.scratch/
+*.log

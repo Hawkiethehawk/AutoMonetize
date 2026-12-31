@@ -1,0 +1,4 @@
+interface:
+  display_name: "AuMo Monitor"
+  short_description: "Read-only AuMo v2 monetization monitoring & change attribution"
+  default_prompt: "Use $aumo-monitor to inspect active monitor profiles, change-attribution batches, and redacted reports via aumo monety."

@@ -1,0 +1,51 @@
+# AuMo v2 Category -> Multi-Entity Account Profile Example (Sanitized)
+# Maps each business category to concrete account labels defined in the `accounts` table.
+
+profiles:
+  - slug: "utility-team-alpha"
+    display_name: "Utility Apps (Team Alpha)"
+    category: "utility"
+    default_mediation: "topon"
+    is_default: true
+    bindings:
+      topon: "team-alpha-topon"
+      admob: "team-alpha-admob"
+      mintegral: "team-alpha-mtg"
+      pangle: "team-alpha-pangle"
+      bigo: "team-alpha-bigo"
+      liftoff: "team-alpha-liftoff"
+      bidmachine: "team-alpha-bm"
+      kwai: "team-alpha-kwai"
+      unity: "team-alpha-unity"
+
+  - slug: "regular-game-alpha"
+    display_name: "Regular Games (MAX Account A)"
+    category: "regular_game"
+    default_mediation: "max"
+    is_default: true
+    bindings:
+      max: "team-a-max"
+      admob: "team-a-admob"
+      mintegral: "team-b-mtg"
+      pangle: "team-a-pangle"
+      bigo: "team-a-bigo"
+      liftoff: "team-a-liftoff"
+      bidmachine: "team-c-bm"
+      unity: "team-a-unity"
+      dt_exchange: "team-d-dt"
+
+  - slug: "regular-game-beta"
+    display_name: "Regular Games (MAX Account B)"
+    category: "regular_game"
+    default_mediation: "max"
+    is_default: false
+    bindings:
+      max: "team-c-max"
+      admob: "team-a-admob"
+      mintegral: "team-b-mtg"
+      pangle: "team-a-pangle"
+      bigo: "team-a-bigo"
+      liftoff: "team-a-liftoff"
+      bidmachine: "team-c-bm"
+      unity: "team-a-unity"
+      dt_exchange: "team-d-dt"
