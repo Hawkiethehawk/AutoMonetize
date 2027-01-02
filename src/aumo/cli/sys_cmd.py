@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform as py_platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,11 +16,12 @@ from aumo.cli.service_ctl import restart_service, service_status, start_service,
 from aumo.cli.skill_installer import SkillInstaller
 from aumo.core.config import AumoSettings
 from aumo.core.crypto import build_secrets_provider
-from aumo.core.errors import EXIT_ERROR, EXIT_OK, AumoError
+from aumo.core.errors import EXIT_ERROR, EXIT_OK, EXIT_VALIDATION_BLOCKED, AumoError
 from aumo.core.models import CliResult
 from aumo.storage.db import Database
 from aumo.storage.migrate_legacy import LegacyMigrator
 from aumo.storage.repositories import AccountRepo
+from aumo.storage.team_pack import TeamPackOptions, export_team_pack, sync_team_pack
 
 sys_app = typer.Typer(help="System health, diagnostics, and offline migration.")
 
@@ -284,6 +286,255 @@ def skill_install(
             status="ok",
             summary=report,
             next_action="Run with --apply to create links" if dry_run else "Skills linked",
+        ),
+        as_json=as_json,
+    )
+    raise typer.Exit(EXIT_OK)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _run_cmd(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+@sys_app.command("export-team-pack")
+def cmd_export_team_pack(
+    out: Path = typer.Option(..., "--out", help="Destination zip path for the team configuration pack."),
+    include_apps: bool = typer.Option(
+        False,
+        "--include-apps/--no-include-apps",
+        help="Include apps and app_platform_assets (default: False).",
+    ),
+    include_browser_sessions: bool = typer.Option(
+        True,
+        "--include-browser-sessions/--no-include-browser-sessions",
+        help="Include platform browser_session secrets in the pack (default: True).",
+    ),
+    write_enabled: bool = typer.Option(
+        False,
+        "--write-enabled/--no-write-enabled",
+        help="Set write_policy.enabled & AUMO_WRITE_ENABLED in the exported pack (default: False).",
+    ),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Export a clean portable team pack zip re-encrypted with a fresh shared master key."""
+    settings = AumoSettings()
+    db = Database(settings.db_path)
+    db.ensure_initialized()
+    try:
+        secrets = build_secrets_provider(settings.key_backend, settings.master_key)
+        summary = export_team_pack(
+            settings,
+            db,
+            secrets,
+            out,
+            options=TeamPackOptions(
+                include_apps=include_apps,
+                include_browser_sessions=include_browser_sessions,
+                write_enabled=write_enabled,
+            ),
+        )
+    except AumoError as exc:
+        _emit(CliResult(status="blocked", summary=exc.to_dict()), as_json=as_json)
+        raise typer.Exit(exc.exit_code) from exc
+    except Exception as exc:
+        _emit(CliResult(status="error", summary={"error": str(exc)}), as_json=as_json)
+        raise typer.Exit(EXIT_ERROR) from exc
+
+    _emit(
+        CliResult(
+            status="ok",
+            summary=summary,
+            artifacts=[summary["zip_path"]],
+            next_action="Share the zip via private team channel only",
+        ),
+        as_json=as_json,
+    )
+    raise typer.Exit(EXIT_OK)
+
+
+@sys_app.command("sync-team-pack")
+def cmd_sync_team_pack(
+    file: Path = typer.Option(..., "--file", help="Path to the updated team configuration pack zip."),
+    sync_config: bool = typer.Option(
+        True,
+        "--sync-config/--no-sync-config",
+        help="Sync config/ files while preserving local write_policy.enabled (default: True).",
+    ),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Incrementally sync shared accounts, profiles, templates, and config from a team pack."""
+    settings = AumoSettings()
+    db = Database(settings.db_path)
+    db.ensure_initialized()
+    try:
+        secrets = build_secrets_provider(settings.key_backend, settings.master_key)
+        summary = sync_team_pack(
+            settings,
+            db,
+            secrets,
+            file,
+            sync_config=sync_config,
+        )
+    except AumoError as exc:
+        _emit(CliResult(status="blocked", summary=exc.to_dict()), as_json=as_json)
+        raise typer.Exit(exc.exit_code) from exc
+    except Exception as exc:
+        _emit(CliResult(status="error", summary={"error": str(exc)}), as_json=as_json)
+        raise typer.Exit(EXIT_ERROR) from exc
+
+    _emit(
+        CliResult(
+            status="ok",
+            summary=summary,
+            next_action="Verify via `aumo account list --json`",
+        ),
+        as_json=as_json,
+    )
+    raise typer.Exit(EXIT_OK)
+
+
+@sys_app.command("upgrade")
+def cmd_upgrade(
+    remote: str = typer.Option("origin", "--remote", help="Git remote name."),
+    branch: str = typer.Option("main", "--branch", help="Git branch name."),
+    install_deps: bool = typer.Option(
+        True,
+        "--install-deps/--no-install-deps",
+        help="Re-run `pip install -e .` when new commits are pulled (default: True).",
+    ),
+    restart_if_running: bool = typer.Option(
+        True,
+        "--restart-if-running/--no-restart-if-running",
+        help="Restart background WebUI server if it was running and code updated (default: True).",
+    ),
+    as_json: bool = typer.Option(True, "--json/--no-json", help="Emit structured JSON output."),
+) -> None:
+    """Safely pull fast-forward updates from GitHub without touching .env, config/, or data/."""
+    repo_root = _repo_root()
+    settings = AumoSettings()
+
+    status_proc = _run_cmd(["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo_root)
+    if status_proc.returncode != 0:
+        _emit(
+            CliResult(
+                status="error",
+                summary={"error": (status_proc.stderr or status_proc.stdout).strip() or "git status failed"},
+            ),
+            as_json=as_json,
+        )
+        raise typer.Exit(EXIT_ERROR)
+
+    dirty_lines = [line for line in status_proc.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        _emit(
+            CliResult(
+                status="blocked",
+                summary={
+                    "error_code": "dirty_worktree",
+                    "message": "Refusing to upgrade: uncommitted tracked changes detected.",
+                    "dirty_files": dirty_lines,
+                },
+                next_action="Commit or stash tracked changes before running `aumo sys upgrade`",
+            ),
+            as_json=as_json,
+        )
+        raise typer.Exit(EXIT_VALIDATION_BLOCKED)
+
+    old_proc = _run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    if old_proc.returncode != 0:
+        _emit(
+            CliResult(
+                status="error",
+                summary={"error": (old_proc.stderr or old_proc.stdout).strip() or "git rev-parse failed"},
+            ),
+            as_json=as_json,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    old_sha = old_proc.stdout.strip()
+
+    was_running = bool(service_status(settings).get("running")) if restart_if_running else False
+
+    pull_proc = _run_cmd(["git", "pull", "--ff-only", remote, branch], cwd=repo_root)
+    if pull_proc.returncode != 0:
+        _emit(
+            CliResult(
+                status="error",
+                summary={
+                    "error": (pull_proc.stderr or pull_proc.stdout).strip() or "git pull --ff-only failed",
+                    "old_sha": old_sha,
+                },
+            ),
+            as_json=as_json,
+        )
+        raise typer.Exit(EXIT_ERROR)
+
+    new_proc = _run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_root)
+    if new_proc.returncode != 0:
+        _emit(
+            CliResult(
+                status="error",
+                summary={"error": (new_proc.stderr or new_proc.stdout).strip() or "git rev-parse failed"},
+            ),
+            as_json=as_json,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    new_sha = new_proc.stdout.strip()
+    updated = old_sha != new_sha
+
+    deps_installed = False
+    if install_deps and updated:
+        pip_proc = _run_cmd([sys.executable, "-m", "pip", "install", "-e", "."], cwd=repo_root)
+        if pip_proc.returncode != 0:
+            _emit(
+                CliResult(
+                    status="error",
+                    summary={
+                        "error": (pip_proc.stderr or pip_proc.stdout).strip() or "pip install -e . failed",
+                        "old_sha": old_sha,
+                        "new_sha": new_sha,
+                        "updated": updated,
+                    },
+                ),
+                as_json=as_json,
+            )
+            raise typer.Exit(EXIT_ERROR)
+        deps_installed = True
+
+    db = Database(settings.db_path)
+    db.ensure_initialized()
+    table_count = len(db.list_tables())
+
+    restarted = False
+    if restart_if_running and was_running and updated:
+        restart_service(settings)
+        restarted = True
+
+    _emit(
+        CliResult(
+            status="ok",
+            summary={
+                "remote": remote,
+                "branch": branch,
+                "old_sha": old_sha,
+                "new_sha": new_sha,
+                "updated": updated,
+                "deps_installed": deps_installed,
+                "table_count": table_count,
+                "restarted": restarted,
+            },
+            next_action="upgraded" if updated else "already_up_to_date",
         ),
         as_json=as_json,
     )

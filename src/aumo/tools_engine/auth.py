@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlparse
 
 from aumo.core.config import ToolsEngineConfig
 from aumo.core.crypto import SecretsProvider
-from aumo.core.errors import ExternalBlockerError, ExternalBlockerKind
+from aumo.core.errors import AuthError, ExternalBlockerError, ExternalBlockerKind
 from aumo.tools_engine.session import (
     TOOLS_SESSION_AAD,
     load_tools_session,
@@ -115,6 +115,15 @@ class ToolsSilentAuthResult:
     token: str = ""
     user_info: dict[str, Any] = field(default_factory=dict)
     storage_state: dict[str, Any] | None = None
+
+
+class AuthRequiredError(AuthError):
+    """Raised when interactive Tools Engine login cannot complete or times out."""
+
+    error_code = "auth_required"
+
+
+ToolsAuthConfig = ToolsSilentAuthConfig
 
 
 def sha256_hex(value: str) -> str:
@@ -831,3 +840,128 @@ async def refresh_tools_session_silent(
     }
     save_tools_session(session_path, updated_payload, secrets, aad=aad)
     return result.token
+
+
+async def interactive_login_tools_engine(
+    config: ToolsAuthConfig,
+    session_path: Path,
+    secrets: SecretsProvider,
+    *,
+    timeout_seconds: int = 180,
+    proxy: str | None = None,
+    aad: str = TOOLS_SESSION_AAD,
+    chromium: Any = None,
+) -> dict[str, Any]:
+    """Launch a visible Chromium window for interactive Feishu QR login and save encrypted session.
+
+    Never writes plaintext tokens/storage_state to disk and never returns the raw token.
+    Raises `AuthRequiredError` on timeout, closed browser window, or invalid configuration.
+    """
+    if config.fixture_origin and not _is_valid_fixture_origin(config.fixture_origin):
+        raise AuthRequiredError("Invalid fixture origin for Tools Engine interactive login")
+    if timeout_seconds < 1 or timeout_seconds > 1800:
+        raise AuthRequiredError("timeout_seconds must be between 1 and 1800")
+
+    web_origin = config.resolved_origin()
+    allowed_hosts = config.resolved_allowed_hosts()
+    if not is_allowed_origin(web_origin, allowed_hosts, fixture_origin=config.fixture_origin):
+        raise AuthRequiredError("Invalid Tools Engine web_origin")
+
+    entry_url = config.resolved_entry_url()
+    deadline = time.monotonic() + float(timeout_seconds)
+
+    def _remaining_ms() -> int:
+        return max(1, int((deadline - time.monotonic()) * 1000))
+
+    pw_ctx = None
+    browser = None
+    context = None
+    try:
+        if chromium is None:
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError as exc:
+                raise AuthRequiredError(
+                    "Playwright is not installed; run `pip install playwright && playwright install chromium`"
+                ) from exc
+            pw_ctx = await async_playwright().start()
+            chromium_obj = pw_ctx.chromium
+        else:
+            chromium_obj = chromium
+
+        launch_kwargs: dict[str, Any] = {
+            "headless": False,
+            "timeout": min(30_000, _remaining_ms()),
+        }
+        cleaned_proxy = proxy.strip() if isinstance(proxy, str) else ""
+        if cleaned_proxy:
+            launch_kwargs["proxy"] = {"server": cleaned_proxy}
+
+        if config.channel:
+            try:
+                browser = await chromium_obj.launch(**launch_kwargs, channel=config.channel)
+            except Exception:
+                browser = await chromium_obj.launch(**launch_kwargs)
+        else:
+            browser = await chromium_obj.launch(**launch_kwargs)
+
+        context = await browser.new_context(
+            viewport={"width": 1280, "height": 860},
+            accept_downloads=False,
+        )
+        page = await context.new_page()
+        page.set_default_timeout(15_000)
+        await page.goto(entry_url, wait_until="domcontentloaded", timeout=min(45_000, _remaining_ms()))
+
+        while time.monotonic() < deadline:
+            if not browser.is_connected():
+                raise AuthRequiredError("Browser disconnected before Tools Engine login completed")
+            pages = [p for p in context.pages if not p.is_closed()]
+            if not pages:
+                raise AuthRequiredError("Browser window closed before Tools Engine login completed")
+
+            for candidate in pages:
+                auth = await _read_authenticated_info(candidate, web_origin, config.previous_token_sha256)
+                if auth:
+                    raw_state = await asyncio.wait_for(context.storage_state(indexed_db=True), timeout=10.0)
+                    trimmed_state = trim_storage_state(
+                        raw_state,
+                        allowed_hosts,
+                        fixture_origin=config.fixture_origin,
+                    )
+                    sanitized_user = sanitize_user_info(auth["user_info"])
+                    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+                    payload: dict[str, Any] = {
+                        "version": 2,
+                        "token": auth["token"],
+                        "user_info": sanitized_user,
+                        "storage_state": trimmed_state,
+                        "updated_at": now_iso,
+                    }
+                    save_tools_session(session_path, payload, secrets, aad=aad)
+                    return {
+                        "session_path": str(session_path),
+                        "has_storage_state": trimmed_state is not None,
+                        "user": sanitized_user,
+                        "updated_at": now_iso,
+                    }
+
+            await asyncio.sleep(min(config.poll_interval_ms, _remaining_ms()) / 1000.0)
+
+        raise AuthRequiredError(
+            f"Timed out after {timeout_seconds}s waiting for Tools Engine Feishu QR login"
+        )
+    except AuthRequiredError:
+        raise
+    except Exception as exc:
+        raise AuthRequiredError(f"Interactive Tools Engine login failed: {exc}") from exc
+    finally:
+        if context is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(context.close(), timeout=2.0)
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(browser.close(), timeout=3.0)
+        if pw_ctx is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(pw_ctx.stop(), timeout=2.0)

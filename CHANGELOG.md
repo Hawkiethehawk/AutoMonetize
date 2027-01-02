@@ -1,5 +1,20 @@
 # 变更记录
 
+## 2027-01-02 维护更新（团队共享配置包、Tools Engine 扫码登录与一键升级）
+
+- 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20270102-124837`。
+- 本次为非版本对象维护推送，不调整包版本号（`pyproject.toml`、`src/aumo/__init__.py`、`webui/package.json` 保持不变）。
+- **实际变更**：
+  - **团队共享配置包导出与安全增量同步**（`src/aumo/storage/team_pack.py`、`src/aumo/cli/sys_cmd.py`）：新增 `export_team_pack` 与 `aumo sys export-team-pack`，在内存中解密并以全新共享 `AUMO_MASTER_KEY` 重加密账号密文，导出单文件 `DELETE` 模式 12 表 SQLite、`config/` 与导入说明 `README-IMPORT.txt`，严格排除个人会话（`tools-engine-session.enc`）、运行日志、限流租约库、PID 文件与历史参考目录；新增 `sync_team_pack` 与 `aumo sys sync-team-pack`，仅增量同步共享账号/密文（重加密至本机密钥）、账号组绑定重映射、模板与非敏感配置，完整保留本地 `.env`、`apps`、`app_platform_assets`、`runs`、`tools_configs`、`audit_logs` 与个人会话。
+  - **Tools Engine 交互扫码登录与只读状态检查**（`src/aumo/tools_engine/auth.py`、`src/aumo/cli/domain_cmds.py`）：新增 `AuthRequiredError`、`ToolsAuthConfig` 与 `interactive_login_tools_engine`（支持代理与 Chromium 回退、登录完成即加密原子写盘、仅返回脱敏摘要），配套 `aumo tools login` 与 `aumo tools status` CLI。
+  - **GitHub 安全一键升级**（`src/aumo/cli/sys_cmd.py`）：新增 `aumo sys upgrade`，检测脏工作区即以退出码 `20` 阻断，支持 `--ff-only` 拉取、可选依赖同步与运行中服务自动重启。
+  - **文档与测试**（`README.md`、`tests/test_team_pack_and_tools_login.py`）：补充上述 5 个命令的简体中文说明；新增测试覆盖重加密导出与沙箱启动、排除项控制、增量同步保留本地数据、Tools Engine 状态/超时处理与 `aumo sys upgrade` 阻断及正常升级流程。
+- **本次真实验证结果**：
+  - `ruff check src tests`：**All checks passed!**
+  - `mypy src`（`strict = true`）：**Success: no issues found in 85 source files**
+  - `pytest`（全量分批）：**113 passed, 1 warning, 0 failed**（批次 1 `78 passed, 1 warning in 46.28s` + 批次 2 `35 passed in 104.72s`）
+  - 公开安全扫描（`secret_scan.py`，覆盖全部改动及新增文件，含本地 `config/forbidden_patterns.txt`）：**0 命中**（`SCANNED=6 HITS=0`；`README.md` 与本次新增/修改文件 `\bv2\b` 命中 **0**）。
+
 ## 2026-12-31 维护更新（WebUI 部署向导、中文脱敏 README 与版本字样清理）
 
 - 目标仓库：`Hawkiethehawk/AutoMonetize`（`main` 分支，**PUBLIC**），维护标签：`patch-20261231-182904`。

@@ -109,6 +109,27 @@ Copy-Item -Recurse config.example config
 
 运营类任务（尤其是 Kettu 自动化）请配置 `worktree: false`，仅调用单条独立 `aumo` CLI 命令，避免修改源码、运行测试或频繁新建工作树；角色模板见 [docs/kettu-ops-role.example.md](docs/kettu-ops-role.example.md)。
 
+## 团队配置包、首次扫码登录与安全升级
+
+面向团队共享部署与日常维护，CLI 提供以下开箱即用的工具命令：
+
+```powershell
+# 导出干净的团队配置包（生成独立共享 AUMO_MASTER_KEY，排除个人会话、日志与审计记录）
+.\.venv\Scripts\aumo.exe sys export-team-pack --out .\team-pack.zip --json
+
+# 已部署同事增量同步团队配置包（保留本地 .env、应用台账、审计记录与 write_policy.enabled）
+.\.venv\Scripts\aumo.exe sys sync-team-pack --file .\team-pack.zip --json
+
+# 首次扫码登录 Tools Engine 并只读核验加密会话（绝不回显明文 token）
+.\.venv\Scripts\aumo.exe tools login --timeout 180 --json
+.\.venv\Scripts\aumo.exe tools status --json
+
+# 安全拉取 GitHub 更新（校验工作区干净 -> git pull --ff-only -> 按需更新依赖与表结构 -> 按需重启 WebUI）
+.\.venv\Scripts\aumo.exe sys upgrade --json
+```
+
+团队配置包包含独立的 `.env`（`AUMO_KEY_BACKEND=env`）、规范化 `config/` 与干净 12 表 `data/aumo.db`，默认关闭外部写入（`--write-enabled` 可按需覆盖），且绝不包含 `data/tools-engine-session.enc`、`data/logs/`、`data/runtime_leases.db` 或 `data/aumo-server.pid`。
+
 ## 离线只读迁移（可选）
 
 如需从历史部署迁移账号、加密凭据（严格内存解密后用 AES-256-GCM 重新加密）、已登记应用与模板基线，可使用只读迁移命令：
